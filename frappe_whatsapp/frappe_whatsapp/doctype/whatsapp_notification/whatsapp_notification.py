@@ -10,7 +10,7 @@ from frappe.integrations.utils import make_post_request
 from frappe.desk.form.utils import get_pdf_link
 from frappe.utils import add_to_date, nowdate, datetime
 
-from frappe_whatsapp.utils import get_whatsapp_account
+from frappe_whatsapp.utils import get_whatsapp_account, only_for_whatsapp_owner
 
 
 class WhatsAppNotification(Document):
@@ -381,9 +381,10 @@ class WhatsAppNotification(Document):
             # print(doc.name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def call_trigger_notifications():
     """Trigger notifications."""
+    only_for_whatsapp_owner()
     try:
         # Directly call the trigger_notifications function
         trigger_notifications()  

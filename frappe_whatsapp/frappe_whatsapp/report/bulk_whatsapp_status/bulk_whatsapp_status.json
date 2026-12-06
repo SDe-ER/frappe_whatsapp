@@ -9,7 +9,7 @@
  "idx": 0,
  "is_standard": "Yes",
  "letterhead": null,
- "modified": "2025-03-02 12:51:43.563449",
+ "modified": "2026-12-07 00:30:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe Whatsapp",
  "name": "Bulk WhatsApp Status",
@@ -20,10 +20,7 @@
  "report_type": "Script Report",
  "roles": [
   {
-   "role": "System Manager"
-  },
-  {
-   "role": "WhatsApp Manager"
+   "role": "SDCE WhatsApp Owner"
   }
  ]
 }

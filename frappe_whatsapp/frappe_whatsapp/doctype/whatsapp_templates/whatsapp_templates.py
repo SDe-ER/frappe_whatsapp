@@ -10,7 +10,7 @@ from frappe.model.document import Document
 from frappe.integrations.utils import make_post_request, make_request
 from frappe.desk.form.utils import get_pdf_link
 
-from frappe_whatsapp.utils import get_whatsapp_account
+from frappe_whatsapp.utils import get_whatsapp_account, only_for_whatsapp_owner
 
 class WhatsAppTemplates(Document):  # nosemgrep: frappe-modifying-but-not-committing-other-method -- get_settings() sets self._token/_url/_version/_business_id/_app_id/_headers as in-memory scratch for the outbound Meta HTTP call; they are not DocType fields and must not be persisted
     """Create whatsapp template."""
@@ -299,9 +299,10 @@ class WhatsAppTemplates(Document):  # nosemgrep: frappe-modifying-but-not-commit
 
         return header
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def fetch():
     """Fetch templates from meta."""
+    only_for_whatsapp_owner()
     """Later improve this code to pass a whatsapp account remove the js funcation so that it is called from whatsapp account doctype """
     whatsapp_accounts = frappe.get_all('WhatsApp Account', filters={'status': 'Active'}, fields=['name', 'token', 'url', 'version', 'business_id'])
 

@@ -1,6 +1,6 @@
 """SDCE: Embedded Signup for WhatsApp Business app onboarding (Coexistence) — DEC-20261108-004.
 
-Flow: a System Manager opens the "whatsapp-signup" Desk page, which calls start_signup() (one-time state bound to
+Flow: the WhatsApp owner (role SDCE WhatsApp Owner) opens the "whatsapp-signup" Desk page, which calls start_signup() (one-time state bound to
 the user and account), launches FB.login with the account's Embedded Signup configuration and featureType
 whatsapp_business_app_onboarding, and posts the returned code + WABA/phone ids to complete_signup().
 complete_signup() exchanges the code server-side (code TTL is 30 s), stores the business token in the encrypted
@@ -14,6 +14,8 @@ import frappe
 import requests
 from frappe import _
 
+from frappe_whatsapp.utils import only_for_whatsapp_owner
+
 STATE_TTL = 600
 COEXISTENCE_EVENT = "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING"
 ID_RE = re.compile(r"^\d{5,25}$")
@@ -24,7 +26,7 @@ def _state_key(state):
 
 
 def _account_for_write(account):
-	frappe.only_for("System Manager")
+	only_for_whatsapp_owner()
 	doc = frappe.get_doc("WhatsApp Account", account)
 	doc.check_permission("write")
 	return doc

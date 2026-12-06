@@ -268,7 +268,7 @@ class TestBulkMessagingUtils(IntegrationTestCase):
         self.assertTrue(
             frappe.get_all(
                 "Error Log",
-                filters={"error": ["like", f"%{doc.name}%"]},
+                or_filters={"error": ["like", f"%{doc.name}%"], "method": ["like", f"%{doc.name}%"]},
                 limit=1,
             ),
             "failure was swallowed without an Error Log entry",

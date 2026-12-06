@@ -7,6 +7,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.integrations.utils import make_post_request, make_request
 
+from frappe_whatsapp.utils import only_for_whatsapp_owner
+
 
 class WhatsAppFlow(Document):
     def before_save(self):
@@ -675,7 +677,7 @@ class WhatsAppFlow(Document):
             return None
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def get_whatsapp_flows(whatsapp_account):
     """Get list of all flows from WhatsApp Business Account.
 
@@ -685,6 +687,7 @@ def get_whatsapp_flows(whatsapp_account):
     Returns:
         List of flows from WhatsApp
     """
+    only_for_whatsapp_owner()
     account = frappe.get_doc("WhatsApp Account", whatsapp_account)
     token = account.get_password("token")
 
@@ -714,7 +717,7 @@ def get_whatsapp_flows(whatsapp_account):
         frappe.throw(_("Failed to fetch flows: {0}").format(str(e)))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def import_flow_from_whatsapp(whatsapp_account, flow_id, flow_name=None):
     """Import a flow from WhatsApp into Frappe.
 
@@ -726,6 +729,7 @@ def import_flow_from_whatsapp(whatsapp_account, flow_id, flow_name=None):
     Returns:
         Name of created WhatsApp Flow document
     """
+    only_for_whatsapp_owner()
     # Check if flow already exists
     existing = frappe.db.exists("WhatsApp Flow", {"flow_id": flow_id})
     if existing:
@@ -812,7 +816,7 @@ def fetch_flow_json_by_id(whatsapp_account, flow_id):
         return None
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def sync_all_flows(whatsapp_account):
     """Sync all flows from WhatsApp Business Account.
 
@@ -824,6 +828,7 @@ def sync_all_flows(whatsapp_account):
     Returns:
         Dict with counts: imported, updated, skipped
     """
+    only_for_whatsapp_owner()
     account = frappe.get_doc("WhatsApp Account", whatsapp_account)
     token = account.get_password("token")
 
