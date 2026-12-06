@@ -17,11 +17,11 @@ Endpoint: `/api/method/frappe_whatsapp.utils.webhook.webhook` (guest, `GET` and 
 - Each change is processed only for the single Active, verified account whose `business_id` (WABA ID) and `phone_id`
   match the payload. There is no fallback to a default account.
 - A message is stored at most once per Meta message id. Meta can repeat a delivery for up to 7 days.
-- Media files are stored as **private** files.
+- Media files are stored as **private** files with the original bytes (see "Media").
 - `smb_message_echoes` (messages sent from the WhatsApp Business app) are stored as `Outgoing` messages. Nothing is
   sent to Meta for them.
-- `history`, `smb_app_state_sync` and `account_update` are kept in the WhatsApp Notification Log only. They are not
-  imported.
+- `history` and `smb_app_state_sync` are stored in the WhatsApp Notification Log and imported by a background job
+  (see "History and contacts"). `account_update` is kept in the log only.
 - The WhatsApp Flow endpoint `handle_flow_request` is not whitelisted.
 - `Allow auto read receipt` now defaults to off.
 
@@ -38,7 +38,7 @@ On the **WhatsApp Account**:
 Prerequisites (Meta): the app must be a Solution Partner or Tech Provider. The Embedded Signup configuration must
 support WhatsApp Business app onboarding, and the page domain must be in the app's allowed domains.
 
-1. Open the Desk page `whatsapp-signup` (System Manager only).
+1. Open the Desk page `whatsapp-signup` (role `SDCE WhatsApp Owner` only).
 2. Select the WhatsApp Account and click **Connect WhatsApp Business app**.
 3. Complete the Meta popup on the phone owner's side.
 
@@ -47,7 +47,55 @@ checks that the phone number belongs to the WABA and reports `is_on_biz_app=true
 then saves the token and IDs and subscribes the app to the WABA. It does not call `/register`, because the number is
 already registered on the WhatsApp Business app.
 
+## Access
+
+Only the role `SDCE WhatsApp Owner` (and Administrator) can read or change the WhatsApp DocTypes, open the signup
+page and the Bulk WhatsApp Status report, or call the whitelisted helper methods. System Manager alone gives no
+access. A media file is a private file attached to its WhatsApp Message, so Frappe allows a download only to a user
+who can read that message.
+
+Limit: a user with System Manager can still give roles to users. Keep the number of System Managers small.
+
+## History and contacts
+
+After Coexistence onboarding, Meta sends the chat history of the business app (webhook field `history`) and its
+contacts (field `smb_app_state_sync`). `frappe_whatsapp/utils/history.py` imports them from the stored log rows:
+
+- One WhatsApp Message per Meta message id. A second delivery of the same id creates nothing.
+- Direction: `history_context.from_me` gives `Outgoing`, all other messages are `Incoming`. `message_echoes` are
+  `Outgoing`.
+- `Message Time` and `creation` hold the original time of the message. `From History Sync` is set.
+- Group threads are skipped.
+- A `media_placeholder` is stored as a text message `[media not available]` with `Media Status` = `Not Available`.
+  When Meta later sends the media of the same message id, the record gets the media and the status `Pending`.
+- Contacts become `WhatsApp Profiles` records (name and number). No Contact, Customer or Supplier is created.
+- The log rows are only read. They are not changed or deleted.
+
+To import the stored rows again (for example the rows received before this version was installed):
+
+```bash
+bench --site <site> execute frappe_whatsapp.utils.history.backfill --kwargs "{'dry_run': 1}"
+bench --site <site> execute frappe_whatsapp.utils.history.backfill --kwargs "{'dry_run': 0}"
+```
+
+The dry run writes nothing and prints the counts. The method is also whitelisted (`POST`) for a user who has
+System Manager **and** `SDCE WhatsApp Owner`.
+
+## Media
+
+`frappe_whatsapp/utils/media.py` downloads media with the account token.
+
+- The stored file has the bytes that Meta returned, without any change. The code writes the file to the private
+  files folder and creates the File record for that file. It does not pass the content to Frappe, because Frappe
+  rewrites JPEG files when the System Setting "Strip EXIF metadata from uploaded images" is on.
+- The sha256 from Meta must match the downloaded bytes. The stored file is read again and compared.
+- `Media Status`: `Pending` (to download), `Downloaded`, `Not Available` (Meta does not have the media), `Failed`
+  (5 attempts failed). Each failure writes an Error Log row. The message record always stays.
+- An hourly job downloads `Pending` media. It waits between files and retries on HTTP 429 and 5xx.
+
 ## Tests
 
 `frappe_whatsapp/utils/test_sdce_webhook_security.py` covers signatures, scoping, idempotency, private media, echoes,
 the GET handshake, whitelisting and the signup checks.
+`frappe_whatsapp/utils/test_sdce_history_and_access.py` covers the access lock, history and contacts import, the
+backfill and original-bytes media.

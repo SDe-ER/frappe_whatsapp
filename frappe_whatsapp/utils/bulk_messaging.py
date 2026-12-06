@@ -2,23 +2,28 @@ import json
 import frappe
 from frappe.utils import cint, now
 
+from frappe_whatsapp.utils import only_for_whatsapp_owner
 
-@frappe.whitelist()
+
+@frappe.whitelist(methods=["GET", "POST"])
 def get_progress(name):
     """Get progress for a bulk message"""
+    only_for_whatsapp_owner()
     doc = frappe.get_doc("Bulk WhatsApp Message", name)
     return doc.get_progress()
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def retry_failed(name):
     """Retry failed messages"""
+    only_for_whatsapp_owner()
     doc = frappe.get_doc("Bulk WhatsApp Message", name)
     doc.retry_failed()
     return True
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def import_recipients(list_name, doctype, mobile_field, name_field=None, filters=None, limit=None, data_fields=None):
     """Import recipients from a DocType"""
+    only_for_whatsapp_owner()
     if filters and isinstance(filters, str):
         filters = json.loads(filters)
 
@@ -66,9 +71,10 @@ def process_scheduled_bulk_messages():
             )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def schedule_bulk_messages():
     """Background job to process bulk WhatsApp messages"""
+    only_for_whatsapp_owner()
     # Find queued bulk messages with recipient counts less than sent counts
     bulk_messages = frappe.get_all(
         "Bulk WhatsApp Message", 

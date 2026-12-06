@@ -21,6 +21,8 @@
   "message",
   "message_type",
   "message_id",
+  "message_timestamp",
+  "is_history",
   "conversation_id",
   "content_type",
   "attach",
@@ -35,6 +37,14 @@
   "flow_token",
   "section_break_flow_response",
   "flow_response",
+  "section_break_media",
+  "media_status",
+  "media_filename",
+  "media_mime_type",
+  "column_break_media",
+  "media_id",
+  "media_sha256",
+  "media_attempts",
   "section_break_iyjf",
   "is_reply",
   "reply_to_message_id",
@@ -276,11 +286,72 @@
    "fieldtype": "JSON",
    "label": "Product Catalog",
    "set_only_once": 1
+  },
+  {
+   "fieldname": "message_timestamp",
+   "fieldtype": "Datetime",
+   "label": "Message Time",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "is_history",
+   "fieldtype": "Check",
+   "label": "From History Sync",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "section_break_media",
+   "fieldtype": "Section Break",
+   "label": "Media"
+  },
+  {
+   "fieldname": "media_status",
+   "fieldtype": "Select",
+   "label": "Media Status",
+   "options": "\nPending\nDownloaded\nNot Available\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "media_filename",
+   "fieldtype": "Data",
+   "label": "Media File Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "media_mime_type",
+   "fieldtype": "Data",
+   "label": "Media MIME Type",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_media",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "media_id",
+   "fieldtype": "Data",
+   "label": "Media ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "media_sha256",
+   "fieldtype": "Data",
+   "label": "Media SHA-256",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "media_attempts",
+   "fieldtype": "Int",
+   "label": "Media Download Attempts",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-02-11 00:34:02.455955",
+ "modified": "2026-12-07 00:30:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe Whatsapp",
  "name": "WhatsApp Message",
@@ -294,7 +365,7 @@
    "print": 1,
    "read": 1,
    "report": 1,
-   "role": "System Manager",
+   "role": "SDCE WhatsApp Owner",
    "share": 1,
    "write": 1
   }

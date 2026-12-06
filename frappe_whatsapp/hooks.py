@@ -123,7 +123,8 @@ scheduler_events = {
         "frappe_whatsapp.utils.trigger_whatsapp_notifications_hourly"
     ],
     "hourly_long": [
-        "frappe_whatsapp.utils.trigger_whatsapp_notifications_hourly_long"
+        "frappe_whatsapp.utils.trigger_whatsapp_notifications_hourly_long",
+        "frappe_whatsapp.utils.media.download_pending",
     ],
     "daily": [
         "frappe_whatsapp.utils.trigger_whatsapp_notifications_daily",

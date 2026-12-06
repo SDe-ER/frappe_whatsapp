@@ -3,6 +3,14 @@ import frappe
 
 from frappe.core.doctype.server_script.server_script_utils import EVENT_MAP
 
+# SDCE access lock (DEC-20261207-001): the only role that may see or manage WhatsApp data.
+OWNER_ROLE = "SDCE WhatsApp Owner"
+
+
+def only_for_whatsapp_owner():
+    """Raise PermissionError unless the user holds the owner role (Administrator passes)."""
+    frappe.only_for(OWNER_ROLE)
+
 
 def run_server_script_for_doc_event(doc, event):
     """Run on each event."""
