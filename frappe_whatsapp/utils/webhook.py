@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 
 import frappe
 from frappe import _
@@ -42,9 +43,11 @@ MEDIA_NOT_AVAILABLE_TEXT = "[media not available]"
 class Run:
 	"""State of one ingestion run (one webhook delivery, one stored log row, or one backfill)."""
 
-	def __init__(self, dry_run=False, defer_media=False):
+	def __init__(self, dry_run=False, commit=False):
 		self.dry_run = dry_run  # count only, write nothing
-		self.defer_media = defer_media  # leave media Pending for the background download
+		# Background job: every message is committed on its own and a message that cannot be stored is logged and
+		# skipped. Webhook request: one transaction, an error fails the request so that Meta sends it again.
+		self.commit = commit
 		self.stats = collections.Counter()
 		self.seen = {}  # dry run: message id -> what a real run would have stored
 		self.names = {}  # number -> contact name
@@ -147,6 +150,9 @@ def post():
 		# The request transaction is rolled back; release the dedupe locks so Meta's retry is processed.
 		run.release_locks()
 		raise
+	if run.media_pending:
+		# Never download inside the guest request: Meta can be slow, and the worker has a time limit.
+		media.enqueue_pending()
 	if background:
 		# History chunks hold thousands of messages: answer Meta now, ingest from the stored row.
 		frappe.enqueue(
@@ -233,11 +239,9 @@ def _ingest(message, account, profile_name, direction, run, history):
 		run.first_timestamp = min(run.first_timestamp or timestamp, timestamp)
 		run.last_timestamp = max(run.last_timestamp or timestamp, timestamp)
 
-	existing = frappe.db.get_value(
-		"WhatsApp Message", {"message_id": message_id}, ["name", "media_id", "media_status"], as_dict=True
-	) or run.seen.get(message_id)
+	existing = run.seen.get(message_id) or _stored(message_id)
 	if existing:
-		return _add_media(existing, fields, account, run)
+		return _add_media(existing, fields, run)
 
 	if run.dry_run:
 		run.seen[message_id] = frappe._dict(media_id=fields.get("media_id"), media_status=fields.get("media_status"))
@@ -245,22 +249,35 @@ def _ingest(message, account, profile_name, direction, run, history):
 
 	lock_key = frappe.cache.make_key(f"frappe_whatsapp:wamid:{message_id}")
 	if not frappe.cache.set(lock_key, 1, nx=True, ex=LOCK_SECONDS):
-		return "duplicate"
+		# Another worker is storing this id right now. If this delivery carries its media, wait for that record.
+		existing = _wait_for_stored(message_id) if run.commit and fields.get("media_id") else None
+		return _add_media(existing, fields, run) if existing else "duplicate"
 	run.locks.append(lock_key)
+	savepoint = "fwa_message"
+	frappe.db.savepoint(savepoint)
 	try:
 		doc = frappe.get_doc(fields)
 		doc.flags.skip_meta_send = True  # never send anything to Meta for webhook-created messages
 		doc.insert(ignore_permissions=True)
+		if history and timestamp:
+			# A history record keeps the time of the original message, so that chats sort correctly.
+			frappe.db.set_value(
+				"WhatsApp Message", doc.name, {"creation": timestamp, "modified": timestamp}, update_modified=False
+			)
 	except Exception:
 		frappe.cache.delete(lock_key)
-		raise
-	if history and timestamp:
-		# A history record keeps the time of the original message, so that chats sort correctly.
-		frappe.db.set_value(
-			"WhatsApp Message", doc.name, {"creation": timestamp, "modified": timestamp}, update_modified=False
-		)
+		if not run.commit:
+			raise
+		# One message that cannot be stored must not lose the thousands of other messages of a history chunk.
+		frappe.db.rollback(save_point=savepoint)
+		frappe.log_error("WhatsApp history: message could not be stored", f"id={message_id} type={message.get('type')}")
+		return "failed"
+	frappe.db.release_savepoint(savepoint)
 	if fields.get("media_id"):
-		_fetch_media(doc.name, account, run)
+		run.media_pending = True
+	if run.commit:
+		# nosemgrep: frappe-manual-commit -- background job; the record must be visible to the delivery that brings its media
+		frappe.db.commit()
 	if flow_response is not None:
 		frappe.publish_realtime(  # nosemgrep: frappe-realtime-pick-room -- upstream behaviour: site-wide event for chat UIs
 			"whatsapp_flow_response",
@@ -270,14 +287,32 @@ def _ingest(message, account, profile_name, direction, run, history):
 	return "created"
 
 
-def _add_media(existing, fields, account, run):
+def _stored(message_id):
+	return frappe.db.get_value(
+		"WhatsApp Message", {"message_id": message_id}, ["name", "media_id", "media_status"], as_dict=True
+	)
+
+
+def _wait_for_stored(message_id):
+	"""The record that another worker is committing for this id, or None after about 3 seconds."""
+	for _attempt in range(6):
+		time.sleep(0.5)
+		# nosemgrep: frappe-manual-commit -- background job; ends the read snapshot so that the other worker's commit is visible
+		frappe.db.commit()
+		existing = _stored(message_id)
+		if existing:
+			return existing
+	return None
+
+
+def _add_media(existing, fields, run):
 	"""A message that is already stored: only a media id that it does not have yet is added.
 
 	Meta sends a history message first as a media_placeholder and later, with the same id, with its media."""
 	if not fields.get("media_id") or existing.media_id or existing.media_status == media.DOWNLOADED:
 		return "duplicate"
 	if run.dry_run:
-		existing.media_id = fields["media_id"]
+		run.seen[fields["message_id"]] = frappe._dict(media_id=fields["media_id"], media_status=media.PENDING)
 		return "media_added"
 	update = {key: fields.get(key) for key in MEDIA_FIELDS}
 	update.update({"content_type": fields["content_type"], "media_attempts": 0})
@@ -285,24 +320,20 @@ def _add_media(existing, fields, account, run):
 		# set_value does not sanitize: the caption is text from the sender for an HTML Editor field.
 		update["message"] = sanitize_html(fields.get("message") or "")
 	frappe.db.set_value("WhatsApp Message", existing.name, update, update_modified=False)
-	_fetch_media(existing.name, account, run)
+	run.media_pending = True
+	if run.commit:
+		# nosemgrep: frappe-manual-commit -- background job; see _ingest
+		frappe.db.commit()
 	return "media_added"
-
-
-def _fetch_media(name, account, run):
-	if run.defer_media:
-		run.media_pending = True
-	else:
-		media.download(name, account)
 
 
 def message_time(message):
 	"""Meta's epoch timestamp as a naive datetime in the system time zone, or None."""
 	try:
 		epoch = int(message.get("timestamp"))
-	except (TypeError, ValueError):
+		utc = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).replace(tzinfo=None)
+	except (TypeError, ValueError, OverflowError, OSError):
 		return None
-	utc = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).replace(tzinfo=None)
 	return convert_utc_to_system_timezone(utc).replace(tzinfo=None)
 
 
@@ -337,6 +368,8 @@ def message_fields(message, account, profile_name, direction, history=False):
 	else:
 		# Echo of a message sent from the phone app: the counterpart is `to`; `from` is our own number.
 		fields.update({"to": message.get("to"), "message_type": "Manual"})
+	if not (fields.get("from") or fields.get("to")):
+		raise ValueError("message without the other party's number")
 	if history:
 		status = (message.get("history_context") or {}).get("status")
 		fields.update({"is_history": 1, "status": status.lower() if isinstance(status, str) else None})

@@ -9,7 +9,7 @@ from frappe.utils.password import set_encrypted_password
 from werkzeug.test import EnvironBuilder
 
 from frappe_whatsapp.testing import IntegrationTestCase
-from frappe_whatsapp.utils import embedded_signup, webhook
+from frappe_whatsapp.utils import embedded_signup, media, webhook
 
 ACC = "SDCE Sec Test Account"
 OTHER = "SDCE Sec Other Account"
@@ -168,9 +168,13 @@ class TestSDCEWebhookSecurity(IntegrationTestCase):
 			"from": "15550001111", "id": "wamid.sec_img_1", "type": "image", "image": {"id": "m1", "caption": "cap"}}
 		meta = MagicMock(status_code=200); meta.json.return_value = {"url": "https://lookaside.example/m1", "mime_type": "image/jpeg"}
 		content = MagicMock(status_code=200, content=_jpeg_bytes())
-		with patch("frappe_whatsapp.utils.media.requests.get", side_effect=[meta, content]):
-			self.assertEqual(self._post(payload).status_code, 200)
-		name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.sec_img_1"})
+		with patch("frappe_whatsapp.utils.media.requests.get", side_effect=[meta, content]) as get:
+			with patch("frappe_whatsapp.utils.webhook.media.enqueue_pending") as enqueue:
+				self.assertEqual(self._post(payload).status_code, 200)
+			get.assert_not_called()  # the guest request never downloads; the background job does
+			enqueue.assert_called_once()
+			name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.sec_img_1"})
+			self.assertEqual(media.download(name), "Downloaded")
 		files = frappe.get_all("File", filters={"attached_to_doctype": "WhatsApp Message", "attached_to_name": name},
 			fields=["is_private", "file_url"])
 		self.assertEqual(len(files), 1)
@@ -185,7 +189,9 @@ class TestSDCEWebhookSecurity(IntegrationTestCase):
 		meta = MagicMock(status_code=200); meta.json.return_value = {"url": "https://lookaside.example/m2", "mime_type": "image/jpeg"}
 		content = MagicMock(status_code=200, content=_jpeg_bytes())
 		with patch("frappe_whatsapp.utils.media.requests.get", side_effect=[meta, content]):
-			self.assertEqual(self._post(payload).status_code, 200)
+			with patch("frappe_whatsapp.utils.webhook.media.enqueue_pending"):
+				self.assertEqual(self._post(payload).status_code, 200)
+			media.download(frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.sec_img_bad"}))
 		row = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.sec_img_bad"},
 			["name", "attach", "media_status", "media_attempts"], as_dict=True)
 		self.assertTrue(row.name)

@@ -8,6 +8,7 @@ from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import frappe
+import frappe.model.document
 from frappe.utils.password import set_encrypted_password
 
 from frappe_whatsapp.testing import IntegrationTestCase
@@ -262,8 +263,49 @@ class TestSDCEHistoryAndAccess(IntegrationTestCase):
 		data = jpeg_with_exif()
 		history.process_log(self._log(media_payload(data)))
 		row = self._row("wamid.hist_placeholder")
+		# code 100 alone is the general "invalid parameter" error: a failed attempt, the media may still exist
 		status, _get = self._download(row.name, data, lookup={"error": {"code": 100}}, lookup_status=400)
+		row = self._row("wamid.hist_placeholder")
+		self.assertEqual((status, row.media_status, row.media_attempts), ("Pending", "Pending", 1))
+		gone = {"error": {"code": 100, "error_subcode": 33}}
+		status, _get = self._download(row.name, data, lookup=gone, lookup_status=400)
 		self.assertEqual((status, self._row("wamid.hist_placeholder").media_status), ("Not Available", "Not Available"))
+
+	def test_account_without_token_counts_as_failed_attempt(self):
+		data = jpeg_with_exif()
+		history.process_log(self._log(media_payload(data)))
+		name = self._row("wamid.hist_placeholder").name
+		frappe.db.delete("__Auth", {"doctype": "WhatsApp Account", "name": ACC, "fieldname": "token"})
+		with patch("frappe_whatsapp.utils.media.requests.get") as get:
+			self.assertEqual(media.download(name), "Pending")
+			get.assert_not_called()
+		self.assertEqual(self._row("wamid.hist_placeholder").media_attempts, 1)
+
+	def test_one_bad_message_does_not_lose_the_others(self):
+		payload = thread_payload()
+		messages = payload["entry"][0]["changes"][0]["value"]["history"][0]["threads"][0]["messages"]
+		messages[0]["timestamp"] = "99999999999999999999"  # out of range: stored without a message time
+		payload["entry"][0]["changes"][0]["value"]["message_echoes"] = [
+			{"from": OWN, "id": "wamid.hist_echo_no_to", "timestamp": "1780000500", "type": "text", "text": {"body": "x"}}]
+		insert = frappe.model.document.Document.insert
+
+		def failing_insert(doc, *args, **kwargs):
+			if doc.doctype == "WhatsApp Message" and doc.message_id == "wamid.hist_out_text":
+				raise frappe.ValidationError("boom")
+			return insert(doc, *args, **kwargs)
+
+		with patch("frappe.model.document.Document.insert", failing_insert):
+			run = history.process_log(self._log(payload))
+		self.assertEqual(self._count(), 5)
+		self.assertIsNone(self._row("wamid.hist_in_text").message_timestamp)
+		self.assertFalse(frappe.db.exists("WhatsApp Message", {"message_id": "wamid.hist_echo_no_to"}))
+		self.assertEqual(run.stats["message|failed|Outgoing|text"], 1)
+		self.assertEqual(run.stats["message|malformed|Outgoing|text"], 1)
+
+		for key in frappe.cache.keys("*frappe_whatsapp:wamid:wamid.hist_*"):
+			frappe.cache.delete(key)
+		history.process_log(self._log(payload))  # the same delivery again stores the message that failed
+		self.assertEqual(self._count(), 6)
 
 	def test_failed_download_ends_as_failed_after_max_attempts(self):
 		data = jpeg_with_exif()

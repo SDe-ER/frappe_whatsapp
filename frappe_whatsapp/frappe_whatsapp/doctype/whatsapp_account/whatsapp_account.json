@@ -59,10 +59,10 @@
    "label": "App ID"
   },
   {
-   "description": "Meta App Secret. Required: webhook POSTs are rejected unless X-Hub-Signature-256 matches.",
    "fieldname": "app_secret",
    "fieldtype": "Password",
-   "label": "App Secret"
+   "label": "App Secret",
+   "description": "Meta App Secret. Required: webhook POSTs are rejected unless X-Hub-Signature-256 matches."
   },
   {
    "fieldname": "embedded_signup_config_id",

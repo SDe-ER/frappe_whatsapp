@@ -153,15 +153,18 @@ def _attempt_failed(doc, reason):
 
 
 def _lookup_says_gone(response) -> bool:
-	"""Meta answers 404, or 400 with error code 100, for a media id it no longer has."""
+	"""Meta answers 404, or 400 with error code 100 and subcode 33 (object does not exist), for a media id it no
+	longer has. Code 100 alone is the general "invalid parameter" error (wrong API version, missing permission):
+	that is a failed attempt, not missing media."""
 	if response.status_code == 404:
 		return True
 	if response.status_code != 400:
 		return False
 	try:
-		return (response.json().get("error") or {}).get("code") == 100
+		error = response.json().get("error") or {}
 	except ValueError:
 		return False
+	return error.get("code") == 100 and error.get("error_subcode") == 33
 
 
 def download(message, account=None):
@@ -172,7 +175,8 @@ def download(message, account=None):
 	account = account or frappe.get_doc("WhatsApp Account", doc.whatsapp_account)
 	token = account.get_password("token", raise_exception=False)
 	if not token:
-		return doc.media_status
+		# Counted, so that media of an account without a token cannot hold the queue forever.
+		return _attempt_failed(doc, "the account has no token")
 
 	headers = {"Authorization": f"Bearer {token}"}
 	try:

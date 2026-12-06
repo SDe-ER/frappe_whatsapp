@@ -132,7 +132,7 @@ def process_log(log, run=None, fields=HISTORY_FIELDS, accounts=None):
 
 	accounts: the accounts whose App Secret signed the delivery. Without it (backfill) every Active account is
 	eligible: a row is stored only after its signature was verified."""
-	run = run or webhook.Run(defer_media=True)
+	run = run or webhook.Run(commit=True)
 	data = json.loads(frappe.db.get_value("WhatsApp Notification Log", log, "meta_data") or "{}")
 	if not isinstance(data, dict):
 		return run
@@ -161,7 +161,7 @@ def process_log(log, run=None, fields=HISTORY_FIELDS, accounts=None):
 
 def process_log_job(log, accounts=None):
 	"""Background job queued by the webhook for a history or contacts delivery."""
-	run = webhook.Run(defer_media=True)
+	run = webhook.Run(commit=True)
 	try:
 		process_log(log, run, accounts=accounts)
 	except Exception:
@@ -201,7 +201,7 @@ def backfill(dry_run=1, since=DEFAULT_SINCE, include_live=1):
 
 
 def run_backfill(dry_run=1, since=DEFAULT_SINCE, include_live=1):
-	run = webhook.Run(dry_run=bool(cint(dry_run)), defer_media=True)
+	run = webhook.Run(dry_run=bool(cint(dry_run)), commit=True)
 	logs = frappe.get_all(
 		"WhatsApp Notification Log",
 		filters={"template": "Webhook", "creation": [">=", since]},
