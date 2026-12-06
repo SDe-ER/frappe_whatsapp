@@ -33,7 +33,12 @@ BATCH = 500
 PAUSE_SECONDS = 0.25
 BACKLOG_LOCK = "frappe_whatsapp:media_backlog"
 BACKLOG_LOCK_SECONDS = 3600
-EXTENSION_RE = re.compile(r"^[a-z0-9]{1,10}$")
+# Extensions that a stored file may get. A sender chooses the file name of a document: an extension outside this
+# list (for example xhtml or svg, which a browser could run from the site's own address) is never used.
+SAFE_EXTENSIONS = frozenset((
+	"jpg", "jpeg", "png", "webp", "gif", "heic", "mp4", "3gp", "mov", "mp3", "m4a", "aac", "amr", "ogg", "opus", "wav",
+	"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "zip", "rar", "7z", "vcf", "bin",
+))
 MIME_EXTENSIONS = {
 	"image/jpeg": "jpg",
 	"image/png": "png",
@@ -60,16 +65,13 @@ def sha256_matches(expected, digest: bytes) -> bool:
 
 
 def extension_for(filename, mime_type) -> str:
-	"""File extension from the sender's file name, else from the MIME type. Lower case, letters and digits only."""
+	"""File extension from the sender's file name, else from the MIME type. Only SAFE_EXTENSIONS, else "bin"."""
 	ext = os.path.splitext(filename or "")[1].lstrip(".").lower()
-	if EXTENSION_RE.match(ext):
+	if ext in SAFE_EXTENSIONS:
 		return ext
 	mime = (mime_type or "").split(";")[0].strip().lower()
 	ext = MIME_EXTENSIONS.get(mime) or (mimetypes.guess_extension(mime) or "").lstrip(".")
-	if EXTENSION_RE.match(ext):
-		return ext
-	ext = re.sub(r"[^a-z0-9]", "", mime.split("/")[-1])[:10]
-	return ext or "bin"
+	return ext if ext in SAFE_EXTENSIONS else "bin"
 
 
 def _get(url, headers, timeout):

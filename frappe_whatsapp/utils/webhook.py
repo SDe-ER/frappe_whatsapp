@@ -24,6 +24,7 @@ import re
 import frappe
 from frappe import _
 from frappe.utils import convert_utc_to_system_timezone
+from frappe.utils.html_utils import sanitize_html
 from frappe.utils.password import get_decrypted_password
 from werkzeug.wrappers import Response
 
@@ -281,7 +282,8 @@ def _add_media(existing, fields, account, run):
 	update = {key: fields.get(key) for key in MEDIA_FIELDS}
 	update.update({"content_type": fields["content_type"], "media_attempts": 0})
 	if existing.media_status == media.NOT_AVAILABLE:
-		update["message"] = fields.get("message")
+		# set_value does not sanitize: the caption is text from the sender for an HTML Editor field.
+		update["message"] = sanitize_html(fields.get("message") or "")
 	frappe.db.set_value("WhatsApp Message", existing.name, update, update_modified=False)
 	_fetch_media(existing.name, account, run)
 	return "media_added"

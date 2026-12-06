@@ -8,8 +8,11 @@ OWNER_ROLE = "SDCE WhatsApp Owner"
 
 
 def only_for_whatsapp_owner():
-    """Raise PermissionError unless the user holds the owner role (Administrator passes)."""
-    frappe.only_for(OWNER_ROLE)
+    """Raise PermissionError unless the user holds the owner role (Administrator passes).
+
+    Not frappe.only_for: older Frappe versions skip that check while tests run."""
+    if frappe.session.user != "Administrator" and OWNER_ROLE not in frappe.get_roles():
+        raise frappe.PermissionError
 
 
 def run_server_script_for_doc_event(doc, event):

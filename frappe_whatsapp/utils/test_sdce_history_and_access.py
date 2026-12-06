@@ -285,6 +285,20 @@ class TestSDCEHistoryAndAccess(IntegrationTestCase):
 		self.assertEqual(media.extension_for(None, "audio/ogg; codecs=opus"), "ogg")
 		self.assertEqual(media.extension_for("../../etc/passwd", "image/jpeg"), "jpg")
 		self.assertEqual(media.extension_for(None, None), "bin")
+		for name in ("page.xhtml", "picture.svg", "run.html", "a.pdf" + chr(10), "x.php"):
+			self.assertEqual(media.extension_for(name, "application/octet-stream"), "bin", name)
+		self.assertEqual(media.extension_for("page.xhtml", "text/html"), "bin")
+
+	def test_caption_of_late_media_is_sanitized(self):
+		data = jpeg_with_exif()
+		history.process_log(self._log(thread_payload()))
+		payload = media_payload(data)
+		payload["entry"][0]["changes"][0]["value"]["messages"][0]["image"]["caption"] = 'photo <img src=x onerror="alert(1)"><script>alert(2)</script>'
+		history.process_log(self._log(payload))
+		message = self._row("wamid.hist_placeholder").message
+		self.assertIn("photo", message)
+		self.assertNotIn("onerror", message)
+		self.assertNotIn("<script", message)
 
 	# contacts ------------------------------------------------------------
 	def test_contacts_become_profiles_only(self):
@@ -374,6 +388,7 @@ class TestSDCEHistoryAndAccess(IntegrationTestCase):
 		self.assertEqual(len(frappe.get_list("WhatsApp Message", filters={"name": row.name})), 1)
 
 	def test_whitelisted_helpers_need_the_owner_role(self):
+		from frappe_whatsapp.frappe_whatsapp.doctype.whatsapp_flow import whatsapp_flow
 		from frappe_whatsapp.frappe_whatsapp.doctype.whatsapp_notification import whatsapp_notification
 		from frappe_whatsapp.frappe_whatsapp.doctype.whatsapp_templates import whatsapp_templates
 		from frappe_whatsapp.utils import embedded_signup
@@ -384,6 +399,8 @@ class TestSDCEHistoryAndAccess(IntegrationTestCase):
 			lambda: bulk_messaging.import_recipients("x", "User", "mobile_no"), bulk_messaging.schedule_bulk_messages,
 			whatsapp_templates.fetch, whatsapp_notification.call_trigger_notifications,
 			lambda: embedded_signup.start_signup(ACC),
+			lambda: whatsapp_flow.get_whatsapp_flows(ACC), lambda: whatsapp_flow.import_flow_from_whatsapp(ACC, "1"),
+			lambda: whatsapp_flow.sync_all_flows(ACC),
 		)
 		for call in calls:
 			with self.assertRaises(frappe.PermissionError):
