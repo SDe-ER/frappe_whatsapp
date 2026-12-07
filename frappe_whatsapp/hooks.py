@@ -12,15 +12,15 @@ app_license = "MIT"
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/frappe_whatsapp/css/frappe_whatsapp.css"
-# SDCE chat widget (DEC-20261207-004). Plain files: the app has no build step. The widget draws nothing and asks
+# SDCE WhatsApp chat (DEC-20261207-005). Plain files: the app has no build step. The script draws nothing and asks
 # the server nothing for a user without the role "SDCE WhatsApp Owner".
 app_include_js = [
     "/assets/frappe_whatsapp/js/frappe_whatsapp.js",
-    "/assets/frappe_whatsapp/whatsapp_chat/whatsapp_chat.js?v=20261207a",
+    "/assets/frappe_whatsapp/sdce_chat/sdce_chat.js?v=20261207b",
 ]
-app_include_css = ["/assets/frappe_whatsapp/whatsapp_chat/whatsapp_chat.css?v=20261207a"]
+app_include_css = ["/assets/frappe_whatsapp/sdce_chat/sdce_chat.css?v=20261207b"]
 
-# Same sounds as shridarpatil/whatsapp_chat.
+# Sounds of the chat: files that Frappe ships.
 sounds = [
     {"name": "chat-notification", "src": "/assets/frappe/sounds/email.mp3", "volume": 0.2},
     {"name": "chat-message-send", "src": "/assets/frappe/sounds/submit.mp3", "volume": 0.2},

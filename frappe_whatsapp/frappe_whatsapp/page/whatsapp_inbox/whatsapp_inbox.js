@@ -1,5 +1,5 @@
-// SDCE (DEC-20261207-004): the WhatsApp inbox page. It shows the same chat list and the same chat as the Desk
-// chat widget (public/whatsapp_chat/whatsapp_chat.js), side by side. The page itself calls no server method.
+// SDCE (DEC-20261207-005): the WhatsApp inbox page. It shows the same chat window as the Desk launcher
+// (public/sdce_chat/sdce_chat.js), full size. The page itself calls no server method.
 frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 	const arabic = (frappe.boot.lang || "").startsWith("ar");
 	const page = frappe.ui.make_app_page({

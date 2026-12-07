@@ -1,11 +1,12 @@
-"""WhatsApp chat widget: server side (SDCE, DEC-20261207-004).
+"""WhatsApp chat: server side (SDCE, DEC-20261207-004, DEC-20261207-005).
 
-The Desk widget and the inbox page read and send through this module. Rules:
+The Desk launcher and the inbox page read and send through this module. Rules:
 - Every method needs the role "SDCE WhatsApp Owner" and permission on WhatsApp Message. There is no guest method.
 - Chats and messages come from the existing WhatsApp Message records (see inbox.py). No Contact, Customer,
   Supplier or other record is created for a number. Names come from WhatsApp Profiles.
 - A message can be sent only to a number that already has a chat, and only while Meta's customer service
   window is open: the last Incoming message of the chat is less than 24 hours old. Templates are not sent.
+- The profile of a chat looks up ERP records by the mobile number, read-only and with the user's own permissions.
 - Opening a chat stores a read mark on the WhatsApp Profile. A read receipt goes to Meta only for an account
   with "Allow auto read receipt" on.
 - Realtime events go to the users who hold the owner role, never to the whole site. An event carries the
@@ -19,8 +20,8 @@ import frappe
 import requests
 from frappe import _
 from frappe.utils import add_to_date, cint, get_datetime, now_datetime
-from pypika import Order
-from pypika.functions import Max
+from pypika import Case, Order
+from pypika.functions import Coalesce, Count, Max, Min
 
 from frappe_whatsapp.utils import OWNER_ROLE, inbox, media
 
@@ -64,6 +65,22 @@ EXTENSION_TYPES = {
 	"txt": "text/plain",
 }
 SETTING_KEYS = ("enable_message_tone", "enable_notifications")
+ROOM_FILTERS = ("unread", "media")
+MEDIA_CONTENT = ("image", "video", "audio", "document")
+# The tabs of the profile panel: tab -> content types.
+MEDIA_KINDS = {"media": ("image", "video"), "docs": ("document",), "links": ()}
+LINK = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+LINKS_PER_MESSAGE = 5
+# ERP records that the profile panel may link to: (DocType, mobile field, title field).
+LINK_SOURCES = (
+	("Employee", "cell_number", "employee_name"),
+	("Customer", "mobile_no", "customer_name"),
+	("Supplier", "mobile_no", "supplier_name"),
+)
+# A number is compared by its last digits: the same mobile is stored with and without the country code.
+LINK_DIGITS = 9
+LINK_MIN_DIGITS = 7
+LINK_LIMIT = 10
 EVENT_MESSAGE = "whatsapp_chat_message"
 EVENT_STATUS = "whatsapp_chat_status"
 
@@ -134,7 +151,7 @@ def _chat_state(chat):
 	return frappe._dict(exists=True, last_incoming_at=last.get("at"), account=last.get("whatsapp_account"))
 
 
-def _unread_total():
+def _unread_numbers():
 	message, number, at = inbox._table()
 	rows = (
 		frappe.qb.from_(message)
@@ -144,7 +161,106 @@ def _unread_total():
 		.run(as_dict=True)
 	)
 	marks = _read_marks()
-	return sum(1 for row in rows if not _is_read(row.last_incoming_at, marks.get(row.number)))
+	return [row.number for row in rows if not _is_read(row.last_incoming_at, marks.get(row.number))]
+
+
+def _unread_count(chat, read_at):
+	"""How many messages of the other party came after the read mark."""
+	message, number, at = inbox._table()
+	condition = (number == chat) & (message.type == "Incoming") & (Coalesce(message.content_type, "") != "reaction")
+	if read_at:
+		condition = condition & (at > get_datetime(read_at))
+	return cint(frappe.qb.from_(message).select(Count("*")).where(condition).run()[0][0])
+
+
+def _media_numbers():
+	message, number, _at = inbox._table()
+	rows = (
+		frappe.qb.from_(message)
+		.select(number.as_("number"))
+		.where(message.content_type.isin(MEDIA_CONTENT) & (number != ""))
+		.distinct()
+		.run(as_dict=True)
+	)
+	return [row.number for row in rows]
+
+
+def _decorate(chat, rows):
+	"""Give each message the message it answers and its reactions. Meta's ids stay on the server."""
+	message, number, at = inbox._table()
+	wanted = {row.reply_to_message_id for row in rows if cint(row.is_reply) and row.reply_to_message_id}
+	own = [row.message_id for row in rows if row.message_id]
+	quoted, reactions = {}, {}
+	if wanted:
+		found = (
+			frappe.qb.from_(message)
+			.select(message.message_id, message.name, message.type, message.content_type, message.message, message.media_filename)
+			.where((number == chat) & message.message_id.isin(sorted(wanted)))
+			.run(as_dict=True)
+		)
+		for row in found:
+			quoted[row.message_id] = {
+				"name": row.name, "type": row.type, "content_type": row.content_type,
+				"message": (row.message or "")[:140], "media_filename": row.media_filename,
+			}
+	if own:
+		found = (
+			frappe.qb.from_(message)
+			.select(message.reply_to_message_id, message.type, message.message)
+			.where((number == chat) & (message.content_type == "reaction") & message.reply_to_message_id.isin(own))
+			.orderby(at)
+			.orderby(message.name)
+			.run(as_dict=True)
+		)
+		for row in found:
+			# One reaction per side; a later one replaces it and an empty one removes it.
+			reactions.setdefault(row.reply_to_message_id, {})[row.type] = row.message or ""
+	for row in rows:
+		row.quoted = quoted.get(row.reply_to_message_id) if cint(row.is_reply) else None
+		row.reactions = [emoji for emoji in reactions.get(row.message_id, {}).values() if emoji]
+		row.can_reply = 1 if row.message_id else 0
+		for key in ("message_id", "reply_to_message_id", "is_reply"):
+			row.pop(key, None)
+	return rows
+
+
+def _linked(chat):
+	"""ERP records with the same mobile number. Read-only: the user's own permissions decide what is shown."""
+	if len(chat) < LINK_MIN_DIGITS:
+		return []
+	tail = chat[-LINK_DIGITS:]
+	pattern = "%" + tail
+	found = {}
+
+	def add(doctype, name, title):
+		found.setdefault((doctype, name), {"doctype": doctype, "name": name, "title": title or name})
+
+	for doctype, field, title in LINK_SOURCES:
+		if not frappe.db.exists("DocType", doctype) or not frappe.has_permission(doctype, "read"):
+			continue
+		meta = frappe.get_meta(doctype)
+		if not (meta.has_field(field) and meta.has_field(title)):
+			continue
+		rows = frappe.get_list(doctype, filters={field: ["like", pattern]}, fields=["name", field, title], limit=LINK_LIMIT)
+		for row in rows:
+			if _digits(row.get(field)).endswith(tail):
+				add(doctype, row.name, row.get(title))
+	if frappe.has_permission("Contact", "read"):
+		contacts = frappe.get_list(
+			"Contact", or_filters={"mobile_no": ["like", pattern], "phone": ["like", pattern]},
+			fields=["name", "mobile_no", "phone"], limit=LINK_LIMIT,
+		)
+		names = [row.name for row in contacts if _digits(row.mobile_no).endswith(tail) or _digits(row.phone).endswith(tail)]
+		if names:
+			links = frappe.get_all(
+				"Dynamic Link",
+				filters={"parenttype": "Contact", "parent": ["in", names], "link_doctype": ["in", [source[0] for source in LINK_SOURCES]]},
+				fields=["link_doctype", "link_name", "link_title"],
+			)
+			for link in links:
+				if frappe.has_permission(link.link_doctype, "read", doc=link.link_name):
+					add(link.link_doctype, link.link_name, link.link_title)
+	return sorted(found.values(), key=lambda row: (row["doctype"], row["title"]))[:LINK_LIMIT]
 
 
 @frappe.whitelist(methods=["GET"])
@@ -159,6 +275,9 @@ def settings():
 		"window_hours": WINDOW_HOURS,
 		"text_max": TEXT_MAX,
 		"accept": sorted("." + extension for extension in EXTENSION_TYPES),
+		"audio_accept": sorted("." + ext for ext, mime in EXTENSION_TYPES.items() if MEDIA_TYPES[mime][0] == "audio"),
+		# Templates stay off until the Meta account can pay for them.
+		"templates_enabled": False,
 	}
 
 
@@ -173,34 +292,110 @@ def save_settings(enable_message_tone: int = 1, enable_notifications: int = 1):
 
 
 @frappe.whitelist(methods=["GET"])
-def rooms(search: str | None = None, start: int = 0, limit: int = inbox.PAGE):
-	"""Chats, newest first, each with its read state and the state of the sending window."""
-	chats = inbox.conversations(search=search, start=start, limit=limit)
+def rooms(search: str | None = None, start: int = 0, limit: int = inbox.PAGE, only: str | None = None):
+	"""Chats, newest first, each with its unread count and the state of the sending window.
+
+	`only`: "unread" or "media" keeps the chats with unread messages or with media."""
+	inbox._guard()
+	unread = _unread_numbers()
+	numbers = None
+	if only in ROOM_FILTERS:
+		numbers = unread if only == "unread" else _media_numbers()
+	chats = inbox._conversations(search, start, limit, numbers)
 	marks = _read_marks([chat.number for chat in chats])
 	for chat in chats:
 		chat.is_read = 1 if _is_read(chat.last_incoming_at, marks.get(chat.number)) else 0
+		chat.unread = 0 if chat.is_read else _unread_count(chat.number, marks.get(chat.number))
 		chat.window = _window(chat.last_incoming_at)
-	return {"rooms": chats, "unread": _unread_total()}
+	return {"rooms": chats, "unread": len(unread)}
 
 
 @frappe.whitelist(methods=["GET"])
 def messages(number: str, start: int = 0, limit: int = inbox.PAGE, search: str | None = None):
 	"""Messages of one chat, newest first, and the state of the sending window."""
 	rows = inbox.messages(number, start=start, limit=limit, search=search)
-	state = _chat_state(_digits(number)) if _digits(number) else frappe._dict(exists=False, last_incoming_at=None)
-	return {"messages": rows, "exists": state.exists, "window": _window(state.last_incoming_at)}
+	chat = _digits(number)
+	state = _chat_state(chat) if chat else frappe._dict(exists=False, last_incoming_at=None)
+	return {"messages": _decorate(chat, rows), "exists": state.exists, "window": _window(state.last_incoming_at)}
 
 
 @frappe.whitelist(methods=["GET"])
-def contacts(search: str):
-	"""Synced contacts for the "new chat" dialog: name and number. Nothing is created."""
+def profile(number: str):
+	"""What the "contact info" panel shows: names, dates, counts and the ERP records with the same mobile."""
 	inbox._guard()
-	search = inbox._clean_search(search)
-	if len(search) < 2:
+	chat = _digits(number)
+	if not chat:
+		return {"exists": False}
+	message, column, at = inbox._table()
+	in_chat = (column == chat) & (Coalesce(message.content_type, "") != "reaction")
+	totals = (
+		frappe.qb.from_(message)
+		.select(
+			Count("*").as_("messages"), Min(at).as_("first_at"), Max(at).as_("last_at"),
+			Max(Case().when(message.type == "Incoming", at)).as_("last_incoming_at"),
+		)
+		.where(in_chat)
+		.run(as_dict=True)[0]
+	)
+	if not cint(totals.messages):
+		return {"exists": False}
+	by_type = dict(
+		frappe.qb.from_(message).select(message.content_type, Count("*")).where(in_chat).groupby(message.content_type).run()
+	)
+	whatsapp_name = (
+		frappe.qb.from_(message)
+		.select(message.profile_name)
+		.where(in_chat & (message.type == "Incoming") & (Coalesce(message.profile_name, "") != ""))
+		.orderby(at, order=Order.desc)
+		.limit(1)
+		.run()
+	)
+	names = inbox._profile_names([chat, f"+{chat}"])
+	return {
+		"exists": True,
+		"number": chat,
+		"name": names.get(chat) or names.get(f"+{chat}") or "",
+		"whatsapp_name": whatsapp_name[0][0] if whatsapp_name else "",
+		"messages": cint(totals.messages),
+		"first_at": totals.first_at,
+		"last_at": totals.last_at,
+		"media": sum(cint(by_type.get(kind)) for kind in MEDIA_KINDS["media"]),
+		"docs": sum(cint(by_type.get(kind)) for kind in MEDIA_KINDS["docs"]),
+		"window": _window(totals.last_incoming_at),
+		"linked": _linked(chat),
+	}
+
+
+@frappe.whitelist(methods=["GET"])
+def chat_media(number: str, kind: str = "media", start: int = 0, limit: int = inbox.PAGE):
+	"""The media, the documents or the links of one chat, newest first."""
+	inbox._guard()
+	chat = _digits(number)
+	if not chat or kind not in MEDIA_KINDS:
 		return []
-	names = inbox._profile_names(search=search)
-	rows = [{"number": number, "name": name or ""} for number, name in names.items()]
-	return sorted(rows, key=lambda row: (row["name"].lower(), row["number"]))[:20]
+	start, limit = inbox._limits(start, limit)
+	message, column, at = inbox._table()
+	query = (
+		frappe.qb.from_(message)
+		.select(
+			message.name, message.type, message.content_type, message.message, at.as_("at"), message.attach,
+			message.media_mime_type, message.media_filename,
+		)
+		.where(column == chat)
+		.orderby(at, order=Order.desc)
+		.orderby(message.name, order=Order.desc)
+		.limit(limit)
+		.offset(start)
+	)
+	if kind == "links":
+		rows = query.where(message.message.like("%http%")).run(as_dict=True)
+		return [
+			{"name": row.name, "type": row.type, "at": row.at, "url": url[:500]}
+			for row in rows
+			for url in LINK.findall(row.message or "")[:LINKS_PER_MESSAGE]
+		]
+	rows = query.where(message.content_type.isin(MEDIA_KINDS[kind]) & (Coalesce(message.attach, "") != "")).run(as_dict=True)
+	return [row for row in rows if inbox.FILE_URL.match(row.attach or "")]
 
 
 @frappe.whitelist(methods=["POST"])
@@ -296,9 +491,11 @@ def _graph(account, path, **kwargs):
 	return body
 
 
-def _deliver(account, chat, text, upload):
+def _deliver(account, chat, text, upload, context_id=None):
 	"""Send one free-form message. Returns Meta's message id."""
 	data = {"messaging_product": "whatsapp", "recipient_type": "individual", "to": chat}
+	if context_id:
+		data["context"] = {"message_id": context_id}
 	if upload is None:
 		data.update({"type": "text", "text": {"preview_url": False, "body": text}})
 	else:
@@ -322,17 +519,71 @@ def _deliver(account, chat, text, upload):
 		raise GraphError(_("WhatsApp did not confirm the message.")) from error
 
 
+def _open_account(chat):
+	"""The account of the chat. Raises unless a free-form message may go to the chat now."""
+	state = _chat_state(chat)
+	if not state.exists:
+		frappe.throw(_("You can send only to a number that already has a chat."))
+	if not _window(state.last_incoming_at)["open"]:
+		frappe.throw(_(
+			"WhatsApp allows a free message only within {0} hours of the customer's last message. "
+			"This chat is outside that time, so the message was not sent."
+		).format(WINDOW_HOURS))
+	if not state.account or frappe.db.get_value("WhatsApp Account", state.account, "status") != "Active":
+		frappe.throw(_("The WhatsApp account of this chat is not active."))
+	return state.account
+
+
+def _reply_target(chat, reply_to):
+	"""Meta's id of the message that is answered. It must be a message of the same chat."""
+	if not reply_to:
+		return None
+	message, column, _at = inbox._table()
+	rows = frappe.qb.from_(message).select(message.message_id).where((message.name == str(reply_to)) & (column == chat)).run()
+	if not rows or not rows[0][0]:
+		frappe.throw(_("The message to reply to was not found in this chat."))
+	return rows[0][0]
+
+
+def _stored_upload(doc):
+	"""The file of a message that was stored when it was first sent."""
+	mime_type = doc.media_mime_type
+	attach = doc.attach or ""
+	if mime_type not in MEDIA_TYPES or not attach.startswith("/private/files/") or not inbox.FILE_URL.match(attach):
+		frappe.throw(_("The file of this message is not stored. Attach it again."))
+	path = frappe.get_site_path("private", "files", os.path.basename(attach))
+	if not os.path.isfile(path):
+		frappe.throw(_("The file of this message is not stored. Attach it again."))
+	with open(path, "rb") as handle:
+		data = handle.read()
+	extension = os.path.splitext(attach)[1].lstrip(".").lower()
+	return frappe._dict(
+		data=data, file_name=doc.media_filename or os.path.basename(attach), mime_type=mime_type,
+		content_type=MEDIA_TYPES[mime_type][0], extension=extension,
+	)
+
+
+def _dispatch(doc, account, chat, text, upload, context_id):
+	"""Make the one request to Meta for a stored record. Returns the error text, or None."""
+	try:
+		message_id = _deliver(account, chat, text, upload, context_id)
+	except GraphError as failure:
+		doc.db_set("status", "Failed", update_modified=False)
+		return str(failure)
+	doc.db_set({"message_id": message_id, "status": "sent"}, update_modified=False)
+	return None
+
+
 @frappe.whitelist(methods=["POST"])
-def send(number: str, message: str | None = None, confirmed: int = 0):
+def send(number: str, message: str | None = None, reply_to: str | None = None):
 	"""Send a free-form text, or a file with an optional caption, to an existing chat inside the 24-hour window.
 
-	The file comes as the multipart field "file". The sender and the time are the owner and the creation of
-	the stored record. A message that Meta refuses is stored with status Failed.
+	The file comes as the multipart field "file". `reply_to` is the record name of the message that is answered.
+	The sender and the time are the owner and the creation of the stored record. A message that Meta refuses is
+	stored with status Failed.
 	"""
 	inbox._guard()
 	frappe.has_permission("WhatsApp Message", "create", throw=True)
-	if not cint(confirmed):
-		frappe.throw(_("Confirm the message before it is sent."))
 	chat = _digits(number)
 	text = (message or "").strip() if isinstance(message, str) else ""
 	upload = _uploaded_file()
@@ -342,18 +593,8 @@ def send(number: str, message: str | None = None, confirmed: int = 0):
 		frappe.throw(_("The text is too long."))
 	if upload is not None and upload.content_type == "audio" and text:
 		frappe.throw(_("A voice or audio file cannot have a caption."))
-
-	state = _chat_state(chat)
-	if not state.exists:
-		frappe.throw(_("You can send only to a number that already has a chat."))
-	if not _window(state.last_incoming_at)["open"]:
-		frappe.throw(_(
-			"WhatsApp allows a free message only within {0} hours of the customer's last message. "
-			"This chat is outside that time, so the message was not sent."
-		).format(WINDOW_HOURS))
-	account_name = state.account
-	if not account_name or frappe.db.get_value("WhatsApp Account", account_name, "status") != "Active":
-		frappe.throw(_("The WhatsApp account of this chat is not active."))
+	account_name = _open_account(chat)
+	context_id = _reply_target(chat, reply_to)
 	_rate_limit()
 
 	account = frappe.get_doc("WhatsApp Account", account_name)
@@ -361,6 +602,7 @@ def send(number: str, message: str | None = None, confirmed: int = 0):
 		"doctype": "WhatsApp Message", "type": "Outgoing", "to": chat, "message_type": "Manual",
 		"content_type": upload.content_type if upload else "text", "message": text,
 		"whatsapp_account": account_name, "message_timestamp": now_datetime(), "label": "Chat",
+		"is_reply": 1 if context_id else 0, "reply_to_message_id": context_id,
 	})
 	doc.flags.skip_meta_send = True  # the request to Meta is made here, once, and never by the controller
 	if upload is not None:
@@ -368,12 +610,7 @@ def send(number: str, message: str | None = None, confirmed: int = 0):
 	# The record exists before anything goes to Meta: a message is never sent without its audit record.
 	doc.status = "Sending"
 	doc.insert()
-	error = None
-	try:
-		doc.db_set({"message_id": _deliver(account, chat, text, upload), "status": "sent"}, update_modified=False)
-	except GraphError as failure:
-		error = str(failure)
-		doc.db_set("status", "Failed", update_modified=False)
+	error = _dispatch(doc, account, chat, text, upload, context_id)
 	if upload is not None:
 		try:
 			sha_hex = hashlib.sha256(upload.data).hexdigest()
@@ -383,6 +620,25 @@ def send(number: str, message: str | None = None, confirmed: int = 0):
 			)
 		except Exception:
 			frappe.log_error("WhatsApp chat: the sent file could not be stored", f"message={doc.name}")
+	return {"ok": error is None, "error": error, "name": doc.name, "status": doc.status}
+
+
+@frappe.whitelist(methods=["POST"])
+def retry(name: str):
+	"""Send a failed message of this chat window again. The same rules as a first send apply."""
+	inbox._guard()
+	frappe.has_permission("WhatsApp Message", "create", throw=True)
+	doc = frappe.get_doc("WhatsApp Message", str(name))
+	if doc.type != "Outgoing" or doc.label != "Chat" or doc.message_id or str(doc.status or "").lower() != "failed":
+		frappe.throw(_("Only a failed message that was written here can be sent again."))
+	chat = _digits(doc.to)
+	account_name = _open_account(chat)
+	upload = None if doc.content_type == "text" else _stored_upload(doc)
+	_rate_limit()
+	doc.db_set("status", "Sending", update_modified=False)
+	account = frappe.get_doc("WhatsApp Account", account_name)
+	context_id = doc.reply_to_message_id if cint(doc.is_reply) else None
+	error = _dispatch(doc, account, chat, doc.message or "", upload, context_id)
 	return {"ok": error is None, "error": error, "name": doc.name, "status": doc.status}
 
 

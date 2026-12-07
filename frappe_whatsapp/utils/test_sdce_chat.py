@@ -1,4 +1,4 @@
-# SDCE tests: WhatsApp chat widget backend (DEC-20261207-004). All values are invented. Meta is always mocked.
+# SDCE tests: WhatsApp chat backend (DEC-20261207-004, DEC-20261207-005). All values are invented. Meta is always mocked.
 import hashlib
 import json
 import os
@@ -19,9 +19,10 @@ from frappe_whatsapp.utils.test_sdce_inbox import PEER_A, PEER_B, contacts_paylo
 
 PLAIN_USER = "wa-plain-user@example.com"
 STRANGER = "15550107777"
-WIDGET_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "public", "whatsapp_chat")
-READ_METHODS = (chat.settings, chat.rooms, chat.messages, chat.contacts)
-WRITE_METHODS = (chat.save_settings, chat.mark_read, chat.send)
+PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "public")
+WIDGET_DIR = os.path.join(PUBLIC_DIR, "sdce_chat")
+READ_METHODS = (chat.settings, chat.rooms, chat.messages, chat.profile, chat.chat_media)
+WRITE_METHODS = (chat.save_settings, chat.mark_read, chat.send, chat.retry)
 RECEIPT = "frappe_whatsapp.frappe_whatsapp.doctype.whatsapp_message.whatsapp_message.WhatsAppMessage.send_read_receipt"
 
 
@@ -112,13 +113,14 @@ class TestSDCEChat(IntegrationTestCase):
 	# ---------------------------------------------------------------- access
 	def test_every_method_refuses_a_user_without_the_role(self):
 		calls = (
-			(chat.settings, {}), (chat.rooms, {}), (chat.messages, {"number": PEER_A}), (chat.contacts, {"search": "ahmed"}),
-			(chat.save_settings, {}), (chat.mark_read, {"number": PEER_A}),
-			(chat.send, {"number": PEER_A, "message": "hello", "confirmed": 1}),
+			(chat.settings, {}), (chat.rooms, {}), (chat.messages, {"number": PEER_A}), (chat.profile, {"number": PEER_A}),
+			(chat.chat_media, {"number": PEER_A}), (chat.save_settings, {}), (chat.mark_read, {"number": PEER_A}),
+			(chat.send, {"number": PEER_A, "message": "hello"}), (chat.retry, {"name": "no-such-record"}),
 		)
 		self.assertEqual({call[0] for call in calls}, set(READ_METHODS + WRITE_METHODS))
 		before = frappe.db.count("WhatsApp Message")
-		for user in (OTHER_USER, PLAIN_USER, "Guest"):
+		# Administrator holds every role by rule, but was not given this one: no chat data for it either.
+		for user in (OTHER_USER, PLAIN_USER, "Guest", "Administrator"):
 			frappe.set_user(user)
 			with patch("requests.post") as post:
 				for method, kwargs in calls:
@@ -149,7 +151,9 @@ class TestSDCEChat(IntegrationTestCase):
 			chat.settings()
 			chat.rooms(search="ahmed")
 			chat.messages(PEER_A)
-			chat.contacts("ahmed")
+			chat.profile(PEER_A)
+			for kind in chat.MEDIA_KINDS:
+				chat.chat_media(PEER_A, kind)
 		self.assertFalse(post.called or get.called or receipt.called)
 		self.assertEqual(frappe.db.sql("select count(*), max(modified) from `tabWhatsApp Message`"), before)
 		self.assertEqual(frappe.db.sql("select count(*), max(modified), max(last_read_at) from `tabWhatsApp Profiles`"), profiles)
@@ -159,13 +163,15 @@ class TestSDCEChat(IntegrationTestCase):
 		result = chat.rooms(limit=200)
 		room = self._room(PEER_A)
 		self.assertEqual((room.name, room.is_read, room.window["open"]), ("Ahmed Supplier", 0, True))
+		# Two of the three messages of the chat came from the other party; nothing was read yet.
+		self.assertEqual(room.unread, 2)
 		self.assertEqual((self._room(PEER_B).is_read, self._room(PEER_B).window["open"]), (0, False))
 		self.assertGreaterEqual(result["unread"], 2)
 
 		with patch("requests.post") as post, patch(RECEIPT) as receipt:
 			self.assertEqual(chat.mark_read(f"+{PEER_A}"), {"receipts": 0})
 		self.assertFalse(post.called or receipt.called)
-		self.assertEqual(self._room(PEER_A).is_read, 1)
+		self.assertEqual((self._room(PEER_A).is_read, self._room(PEER_A).unread), (1, 0))
 		self.assertEqual(chat.rooms(limit=200)["unread"], result["unread"] - 1)
 		self.assertEqual(chat.mark_read(STRANGER), {"receipts": 0})
 		self.assertFalse(frappe.db.exists("WhatsApp Profiles", {"number": STRANGER}))
@@ -195,13 +201,92 @@ class TestSDCEChat(IntegrationTestCase):
 			self.assertEqual(chat.mark_read(PEER_A), {"receipts": 1})
 			self.assertEqual(receipt.call_count, 1)
 
-	def test_contacts_search_creates_nothing(self):
-		counts = lambda: (frappe.db.count("Contact"), frappe.db.count("WhatsApp Profiles"))  # noqa: E731
+	def test_rooms_can_be_filtered_by_unread_and_media(self):
+		numbers = lambda only: {room.number for room in chat.rooms(limit=200, only=only)["rooms"]} & {PEER_A, PEER_B}  # noqa: E731
+		self.assertEqual(numbers("unread"), {PEER_A, PEER_B})
+		chat.mark_read(PEER_A)
+		self.assertEqual(numbers("unread"), {PEER_B})
+		self.assertEqual(numbers("media"), set())
+		name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_b1"}, "name")
+		frappe.db.set_value("WhatsApp Message", name, "content_type", "document", update_modified=False)
+		self.assertEqual(numbers("media"), {PEER_B})
+		# An unknown filter is no filter.
+		self.assertEqual(numbers("anything"), {PEER_A, PEER_B})
+		self.assertEqual(numbers(None), {PEER_A, PEER_B})
+
+	def _incoming(self, message_id, **fields):
+		frappe.set_user("Administrator")
+		doc = frappe.get_doc({
+			"doctype": "WhatsApp Message", "type": "Incoming", "from": PEER_A, "message_id": message_id,
+			"whatsapp_account": ACC, "message_timestamp": now_datetime(), "content_type": "text", **fields,
+		})
+		doc.insert(ignore_permissions=True)
+		frappe.set_user(OWNER_USER)
+		return doc.name
+
+	def test_a_reply_shows_the_answered_message_and_reactions_sit_on_their_message(self):
+		reply = self._incoming("wamid.inbox_q1", message="yes, that list", is_reply=1, reply_to_message_id="wamid.inbox_a2")
+		self._incoming("wamid.inbox_r1", content_type="reaction", message="\U0001F44D", reply_to_message_id="wamid.inbox_a2")
+		self._incoming("wamid.inbox_r2", content_type="reaction", message="", reply_to_message_id="wamid.inbox_a1")
+		rows = {row.name: row for row in chat.messages(PEER_A)["messages"]}
+		# A reaction is not a message of its own.
+		self.assertEqual(len(rows), 4)
+		answered = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a2"}, "name")
+		self.assertEqual(rows[reply].quoted, {
+			"name": answered, "type": "Outgoing", "content_type": "text", "message": "our price list", "media_filename": None,
+		})
+		self.assertEqual((rows[answered].reactions, rows[answered].quoted, rows[answered].can_reply), (["\U0001F44D"], None, 1))
+		# An empty reaction means that it was removed.
+		first = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a1"}, "name")
+		self.assertEqual(rows[first].reactions, [])
+		for row in rows.values():
+			self.assertFalse({"message_id", "reply_to_message_id", "is_reply"} & set(row))
+		self.assertEqual(self._room(PEER_A).messages, 6)
+
+	def test_profile_shows_names_dates_counts_and_linked_records_and_creates_nothing(self):
+		counts = lambda: tuple(frappe.db.count(doctype) for doctype in ("Contact", "WhatsApp Profiles", "User", "WhatsApp Message"))  # noqa: E731
 		before = counts()
-		self.assertEqual(chat.contacts("ahmed"), [{"number": PEER_A, "name": "Ahmed Supplier"}])
-		self.assertEqual(chat.contacts("a"), [])
-		self.assertEqual(chat.contacts("' or '1'='1"), [])
+		frappe.db.set_value("User", OTHER_USER, "mobile_no", "0" + PEER_A[-9:], update_modified=False)
+		frappe.db.set_value("User", PLAIN_USER, "mobile_no", "7" + PEER_A[-8:], update_modified=False)
+		with patch.object(chat, "LINK_SOURCES", (("User", "mobile_no", "full_name"),)):
+			result = chat.profile(f"+{PEER_A}")
+		self.assertEqual(
+			(result["exists"], result["number"], result["name"], result["whatsapp_name"], result["messages"]),
+			(True, PEER_A, "Ahmed Supplier", "A", 3),
+		)
+		self.assertEqual((result["media"], result["docs"], result["window"]["open"]), (0, 0, True))
+		self.assertLess(result["first_at"], result["last_at"])
+		self.assertEqual([(row["doctype"], row["name"]) for row in result["linked"]], [("User", OTHER_USER)])
+		self.assertEqual(chat.profile(STRANGER), {"exists": False})
+		self.assertEqual(chat.profile(""), {"exists": False})
 		self.assertEqual(counts(), before)
+
+	def test_linked_records_follow_the_permissions_of_the_user(self):
+		frappe.db.set_value("User", OTHER_USER, "mobile_no", "0" + PEER_A[-9:], update_modified=False)
+		with patch.object(chat, "LINK_SOURCES", (("User", "mobile_no", "full_name"),)):
+			self.assertEqual(len(chat._linked(PEER_A)), 1)
+			with patch("frappe.has_permission", return_value=False):
+				self.assertEqual(chat._linked(PEER_A), [])
+			self.assertEqual(chat._linked("12345"), [])
+
+	def test_chat_media_lists_media_documents_and_links(self):
+		name = lambda message_id: frappe.db.get_value("WhatsApp Message", {"message_id": message_id}, "name")  # noqa: E731
+		values = (
+			("wamid.inbox_a1", {"content_type": "image", "attach": "/private/files/wa-site.jpg"}),
+			("wamid.inbox_a2", {"content_type": "document", "attach": "/private/files/wa-list.pdf", "media_filename": "list.pdf"}),
+			("wamid.inbox_a3", {"message": "see https://example.com/a?b=1 and <a href=\"http://example.org/x\">x</a>"}),
+		)
+		for message_id, fields in values:
+			frappe.db.set_value("WhatsApp Message", name(message_id), fields, update_modified=False)
+		self.assertEqual([(row.name, row.attach) for row in chat.chat_media(PEER_A, "media")], [(name("wamid.inbox_a1"), "/private/files/wa-site.jpg")])
+		self.assertEqual([(row.name, row.media_filename) for row in chat.chat_media(PEER_A, "docs")], [(name("wamid.inbox_a2"), "list.pdf")])
+		self.assertEqual([row["url"] for row in chat.chat_media(PEER_A, "links")], ["https://example.com/a?b=1", "http://example.org/x"])
+		# A file address outside the site's file folders is never returned.
+		frappe.db.set_value("WhatsApp Message", name("wamid.inbox_a1"), "attach", "https://example.com/a.jpg", update_modified=False)
+		self.assertEqual(chat.chat_media(PEER_A, "media"), [])
+		self.assertEqual(chat.chat_media(PEER_A, "other"), [])
+		self.assertEqual(chat.chat_media(PEER_B, "media"), [])
+		self.assertEqual((chat.profile(PEER_A)["media"], chat.profile(PEER_A)["docs"]), (1, 1))
 
 	def test_messages_return_the_window_of_the_chat(self):
 		result = chat.messages(PEER_A)
@@ -220,7 +305,7 @@ class TestSDCEChat(IntegrationTestCase):
 		counts = lambda: (frappe.db.count("Contact"), frappe.db.count("WhatsApp Profiles"), frappe.db.count("Communication"))  # noqa: E731
 		before = counts()
 		with patch("requests.post", return_value=graph_response({"messages": [{"id": "wamid.inbox_sent_1"}]})) as post:
-			result = chat.send(f"+{PEER_A}", "  thank you  ", confirmed=1)
+			result = chat.send(f"+{PEER_A}", "  thank you  ")
 		self.assertEqual((result["ok"], result["status"], result["error"]), (True, "sent", None))
 		self.assertEqual(post.call_count, 1)
 		url, kwargs = post.call_args.args[0], post.call_args.kwargs
@@ -245,33 +330,35 @@ class TestSDCEChat(IntegrationTestCase):
 			self._age("wamid.inbox_a3", hours)
 			with patch("requests.post", return_value=graph_response({"messages": [{"id": f"wamid.inbox_sent_w{int(hours)}"}]})) as post:
 				if allowed:
-					self.assertTrue(chat.send(PEER_A, "inside", confirmed=1)["ok"])
+					self.assertTrue(chat.send(PEER_A, "inside")["ok"])
 				else:
 					with self.assertRaises(frappe.ValidationError) as raised:
-						chat.send(PEER_A, "outside", confirmed=1)
+						chat.send(PEER_A, "outside")
 					self.assertIn("24", str(raised.exception))
 				self.assertEqual(post.called, allowed)
 		self.assertEqual([row.message for row in self._sent()], ["inside"])
 		# The other chat has only old messages.
 		with patch("requests.post") as post, self.assertRaises(frappe.ValidationError):
-			chat.send(PEER_B, "hello", confirmed=1)
+			chat.send(PEER_B, "hello")
 		self.assertFalse(post.called)
 
 	def test_an_outgoing_message_does_not_open_the_window(self):
 		self._age("wamid.inbox_a3", 30)
 		self._age("wamid.inbox_a2", 1)  # our own message, one hour old
 		with patch("requests.post") as post, self.assertRaises(frappe.ValidationError):
-			chat.send(PEER_A, "hello", confirmed=1)
+			chat.send(PEER_A, "hello")
 		self.assertFalse(post.called)
 
-	def test_send_needs_a_confirmation_an_existing_chat_and_content(self):
+	def test_send_needs_an_existing_chat_and_content(self):
 		cases = (
-			{"number": PEER_A, "message": "hello"},
-			{"number": PEER_A, "message": "hello", "confirmed": 0},
-			{"number": STRANGER, "message": "hello", "confirmed": 1},
-			{"number": "", "message": "hello", "confirmed": 1},
-			{"number": PEER_A, "message": "   ", "confirmed": 1},
-			{"number": PEER_A, "message": "x" * (chat.TEXT_MAX + 1), "confirmed": 1},
+			{"number": STRANGER, "message": "hello"},
+			{"number": "", "message": "hello"},
+			{"number": PEER_A, "message": "   "},
+			{"number": PEER_A},
+			{"number": PEER_A, "message": "x" * (chat.TEXT_MAX + 1)},
+			# The message to answer must be a message of the same chat, and one that Meta knows.
+			{"number": PEER_A, "message": "hello", "reply_to": frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_b1"}, "name")},
+			{"number": PEER_A, "message": "hello", "reply_to": "no-such-record"},
 		)
 		with patch("requests.post") as post:
 			for kwargs in cases:
@@ -282,10 +369,64 @@ class TestSDCEChat(IntegrationTestCase):
 		self.assertEqual(self._sent(STRANGER), [])
 		self.assertFalse(frappe.db.exists("WhatsApp Profiles", {"number": STRANGER}))
 
+	def test_a_reply_carries_the_answered_message(self):
+		answered = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
+		with patch("requests.post", return_value=graph_response({"messages": [{"id": "wamid.inbox_sent_q"}]})) as post:
+			result = chat.send(PEER_A, "noted", reply_to=answered)
+		self.assertTrue(result["ok"])
+		self.assertEqual(post.call_args.kwargs["json"]["context"], {"message_id": "wamid.inbox_a3"})
+		row = next(row for row in chat.messages(PEER_A)["messages"] if row.name == result["name"])
+		self.assertEqual((row.quoted["name"], row.quoted["message"]), (answered, "live hello"))
+
+	def test_a_failed_message_can_be_sent_again_under_the_same_rules(self):
+		refusal = graph_response({"error": {"message": "temporary"}}, status=500)
+		with patch("requests.post", return_value=refusal):
+			failed = chat.send(PEER_A, "hello again")
+		self.assertEqual(failed["status"], "Failed")
+		with patch("requests.post", return_value=graph_response({"messages": [{"id": "wamid.inbox_sent_again"}]})) as post:
+			result = chat.retry(failed["name"])
+			self.assertEqual((result["ok"], result["status"], result["name"]), (True, "sent", failed["name"]))
+			self.assertEqual(post.call_args.kwargs["json"]["text"]["body"], "hello again")
+			# A message that went out is never sent twice.
+			with self.assertRaises(frappe.ValidationError):
+				chat.retry(failed["name"])
+			self.assertEqual(post.call_count, 1)
+		(row,) = self._sent()
+		self.assertEqual((row.status, row.message_id), ("sent", "wamid.inbox_sent_again"))
+
+	def test_retry_is_refused_for_other_records_and_outside_the_window(self):
+		incoming = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
+		echo = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a2"}, "name")
+		frappe.db.set_value("WhatsApp Message", echo, {"status": "failed", "message_id": None}, update_modified=False)
+		with patch("requests.post", return_value=graph_response({"error": {"message": "temporary"}}, status=500)):
+			failed = chat.send(PEER_A, "late")
+		self._age("wamid.inbox_a3", 30)
+		with patch("requests.post") as post:
+			for name in (incoming, echo, failed["name"]):
+				with self.assertRaises(frappe.ValidationError, msg=name):
+					chat.retry(name)
+			with self.assertRaises(frappe.DoesNotExistError):
+				chat.retry("no-such-record")
+		self.assertFalse(post.called)
+		self.assertEqual(frappe.db.get_value("WhatsApp Message", failed["name"], "status"), "Failed")
+
+	def test_a_failed_file_is_sent_again_from_the_stored_bytes(self):
+		file = upload()
+		with patch.object(chat, "_uploaded_file", return_value=file), patch(
+			"requests.post", return_value=graph_response({"error": {"message": "temporary"}}, status=500)
+		):
+			failed = chat.send(PEER_A, "the site today")
+		responses = [graph_response({"id": "media-78"}), graph_response({"messages": [{"id": "wamid.inbox_sent_file2"}]})]
+		with patch("requests.post", side_effect=responses) as post:
+			self.assertTrue(chat.retry(failed["name"])["ok"])
+		media_call, message_call = post.call_args_list
+		self.assertEqual(media_call.kwargs["files"], {"file": ("site photo.jpg", file.data, "image/jpeg")})
+		self.assertEqual(message_call.kwargs["json"]["image"], {"id": "media-78", "caption": "the site today"})
+
 	def test_a_refused_message_is_stored_as_failed(self):
 		refusal = graph_response({"error": {"message": "(#131047) Re-engagement message", "code": 131047}}, status=400)
 		with patch("requests.post", return_value=refusal):
-			result = chat.send(PEER_A, "hello", confirmed=1)
+			result = chat.send(PEER_A, "hello")
 		self.assertEqual((result["ok"], result["status"]), (False, "Failed"))
 		self.assertIn("131047", result["error"])
 		(row,) = self._sent()
@@ -295,7 +436,7 @@ class TestSDCEChat(IntegrationTestCase):
 		file = upload()
 		responses = [graph_response({"id": "media-77"}), graph_response({"messages": [{"id": "wamid.inbox_sent_file"}]})]
 		with patch.object(chat, "_uploaded_file", return_value=file), patch("requests.post", side_effect=responses) as post:
-			result = chat.send(PEER_A, "the site today", confirmed=1)
+			result = chat.send(PEER_A, "the site today")
 		self.assertTrue(result["ok"])
 		media_call, message_call = post.call_args_list
 		self.assertEqual(media_call.args[0], f"https://graph.facebook.com/v26.0/{PHONE}/media")
@@ -336,10 +477,10 @@ class TestSDCEChat(IntegrationTestCase):
 	def test_sending_is_rate_limited_per_user(self):
 		answers = [graph_response({"messages": [{"id": f"wamid.inbox_sent_r{index}"}]}) for index in range(5)]
 		with patch.object(chat, "SEND_LIMIT", 2), patch("requests.post", side_effect=answers) as post:
-			chat.send(PEER_A, "one", confirmed=1)
-			chat.send(PEER_A, "two", confirmed=1)
+			chat.send(PEER_A, "one")
+			chat.send(PEER_A, "two")
 			with self.assertRaises(frappe.TooManyRequestsError):
-				chat.send(PEER_A, "three", confirmed=1)
+				chat.send(PEER_A, "three")
 		self.assertEqual(post.call_count, 2)
 		self.assertEqual(sorted(row.message for row in self._sent()), ["one", "two"])
 
@@ -382,22 +523,29 @@ class TestSDCEChat(IntegrationTestCase):
 
 	# ---------------------------------------------------------------- the shipped files
 	def test_widget_files_and_hooks(self):
-		with open(os.path.join(WIDGET_DIR, "whatsapp_chat.js"), encoding="utf-8") as handle:
+		with open(os.path.join(WIDGET_DIR, "sdce_chat.js"), encoding="utf-8") as handle:
 			script = handle.read()
 		self.assertEqual(set(re.findall(r"frappe_whatsapp\.[\w.]+", script)), {"frappe_whatsapp.utils.chat."})
 		self.assertIn(f'const ROLE = "{OWNER_ROLE}";', script)
 		for forbidden in ("innerHTML", ".html(", "insertAdjacentHTML", "document.write", "eval(", "frappe.client", "frappe.db.", "allow_guest"):
 			self.assertNotIn(forbidden, script, forbidden)
-		for method in re.findall(r'(?:get|post)\("(\w+)"', script) + ["send"]:
-			self.assertIn(getattr(chat, method), frappe.whitelisted, method)
-		for name in ("LICENSE", "NOTICE", "whatsapp_chat.css"):
-			self.assertTrue(os.path.getsize(os.path.join(WIDGET_DIR, name)) > 500, name)
-		with open(os.path.join(WIDGET_DIR, "LICENSE"), encoding="utf-8") as handle:
-			self.assertIn("GNU GENERAL PUBLIC LICENSE", handle.read(200))
+		called = set(re.findall(r'(?:get|post|upload)\("(\w+)"', script))
+		self.assertEqual(called, {method.__name__ for method in READ_METHODS + WRITE_METHODS})
+		with open(os.path.join(WIDGET_DIR, "sdce_chat.css"), encoding="utf-8") as handle:
+			styles = handle.read()
+		for token in ("#00a884", "#d9fdd3", "#005c4b", "#efeae2", "#0b141a", "#53bdeb", "#25d366"):
+			self.assertIn(token, styles, token)
+		with open(os.path.join(WIDGET_DIR, "wallpaper.svg"), encoding="utf-8") as handle:
+			wallpaper = handle.read()
+		self.assertIn("<svg", wallpaper)
+		for forbidden in ("<script", "href=", "<image", "<foreignObject"):
+			self.assertNotIn(forbidden, wallpaper, forbidden)
+		# The earlier port of another project's interface files is gone; these files are written for this app.
+		self.assertFalse(os.path.exists(os.path.join(PUBLIC_DIR, "whatsapp_chat")))
 		self.assertEqual(
 			[(sound["name"], sound["src"], sound["volume"]) for sound in hooks.sounds],
 			[("chat-notification", "/assets/frappe/sounds/email.mp3", 0.2), ("chat-message-send", "/assets/frappe/sounds/submit.mp3", 0.2),
 				("chat-message-receive", "/assets/frappe/sounds/alert.mp3", 0.5)],
 		)
-		self.assertTrue(any("whatsapp_chat/whatsapp_chat.js" in path for path in hooks.app_include_js))
-		self.assertTrue(any("whatsapp_chat/whatsapp_chat.css" in path for path in hooks.app_include_css))
+		self.assertTrue(any("sdce_chat/sdce_chat.js" in path for path in hooks.app_include_js))
+		self.assertTrue(any("sdce_chat/sdce_chat.css" in path for path in hooks.app_include_css))
