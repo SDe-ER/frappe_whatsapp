@@ -429,7 +429,8 @@ class TestSDCEChat(IntegrationTestCase):
 	def test_retry_is_refused_for_other_records_and_outside_the_window(self):
 		incoming = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
 		echo = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a2"}, "name")
-		frappe.db.set_value("WhatsApp Message", echo, {"status": "failed", "message_id": None}, update_modified=False)
+		# A failed message that was not written in the chat window (no label "Chat"). Its Meta id stays: the cleanup finds it by that.
+		frappe.db.set_value("WhatsApp Message", echo, "status", "failed", update_modified=False)
 		with patch("requests.post", return_value=graph_response({"error": {"message": "temporary"}}, status=500)):
 			failed = chat.send(PEER_A, "late")
 		self._age("wamid.inbox_a3", 30)
