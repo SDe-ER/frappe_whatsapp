@@ -9,6 +9,7 @@
 	const INBOX_ROUTE = "whatsapp-inbox";
 	const PAGE = 50;
 	const TAB_LIMIT = 200;
+	const JUMP_PAGES = 40;
 	const SINGLE_WIDTH = 760;
 	const REFRESH_MS = 60000;
 	const VIEWABLE = ["image", "video"];
@@ -73,7 +74,7 @@
 			linked: "مرتبط في ERP", noLinked: "لا يوجد سجل بهذا الرقم", searchChat: "بحث داخل المحادثة", noHits: "لا توجد نتائج",
 			tabMedia: "الوسائط", tabDocs: "المستندات", tabLinks: "الروابط", nothing: "لا يوجد", download: "تنزيل الأصل",
 			previous: "السابق", next: "التالي", tone: "صوت الرسائل", alerts: "تنبيه الرسائل الجديدة", on: "مفعّل", off: "متوقف",
-			newMessage: "رسالة واتساب جديدة", sendFailed: "تعذّر الإرسال", of: "{0} من {1}",
+			newMessage: "رسالة واتساب جديدة", sendFailed: "تعذّر الإرسال", of: "{0} من {1}", busy: "انتظر حتى ينتهي الإرسال الحالي",
 		},
 		en: {
 			title: "WhatsApp", search: "Search a chat or a message", all: "All", unread: "Unread", media: "With media",
@@ -93,7 +94,7 @@
 			linked: "Linked in ERP", noLinked: "No record with this number", searchChat: "Search in this chat", noHits: "No results",
 			tabMedia: "Media", tabDocs: "Docs", tabLinks: "Links", nothing: "Nothing here", download: "Download original",
 			previous: "Previous", next: "Next", tone: "Message sound", alerts: "New message alert", on: "On", off: "Off",
-			newMessage: "New WhatsApp message", sendFailed: "The message was not sent", of: "{0} of {1}",
+			newMessage: "New WhatsApp message", sendFailed: "The message was not sent", of: "{0} of {1}", busy: "Wait until the current message is sent",
 		},
 	};
 
@@ -181,12 +182,14 @@
 		return el("span", { class: "sdwa-avatar" + (size ? " is-" + size : ""), style: "background:" + COLORS[sum % COLORS.length] }, initials || icon("person"));
 	}
 
+	const KINDS = new Map([
+		["image", ["image", "image"]], ["video", ["video", "video"]], ["audio", ["mic", "voice"]], ["document", ["doc", "file"]],
+		["location", ["pin", "location"]], ["contact", ["person", "contact"]], ["reaction", ["emoji", "reaction"]],
+	]);
 	function kindOf(type, mime) {
 		if (type === "image" && /webp/i.test(mime || "")) return ["image", t("sticker")];
-		return {
-			image: ["image", t("image")], video: ["video", t("video")], audio: ["mic", t("voice")], document: ["doc", t("file")],
-			location: ["pin", t("location")], contact: ["person", t("contact")], reaction: ["emoji", t("reaction")],
-		}[type] || [null, ""];
+		const kind = KINDS.get(type);
+		return kind ? [kind[0], t(kind[1])] : [null, ""];
 	}
 
 	// What the chat list and a quoted block show for a message: an icon and one line of text.
@@ -201,7 +204,7 @@
 		if (["read", "played", "marked as read"].includes(value)) return ["tick2", "is-read"];
 		if (value === "delivered") return ["tick2", ""];
 		if (["sent", "success", "accepted"].includes(value)) return ["tick1", ""];
-		if (["sending", "pending"].includes(value)) return ["clock", ""];
+		if (["sending", "pending", "unconfirmed"].includes(value)) return ["clock", ""];
 		if (["failed", "error"].includes(value)) return ["alert", "is-failed"];
 		return null;
 	}
@@ -466,9 +469,9 @@
 
 		loadOlder() {
 			const chat = this.chat;
-			if (!chat || this.loadingRows || !this.moreRows) return;
+			if (!chat || this.loadingRows || !this.moreRows) return Promise.resolve();
 			this.loadingRows = true;
-			get("messages", { number: chat.number, start: this.rows.filter((row) => !row.local).length, limit: PAGE }).then((result) => {
+			return get("messages", { number: chat.number, start: this.rows.filter((row) => !row.local).length, limit: PAGE }).then((result) => {
 				if (this.chat !== chat || !result) return;
 				const older = (result.messages || []).slice().reverse();
 				const known = new Set(this.rows.map((row) => row.name));
@@ -488,7 +491,12 @@
 			const chat = this.chat;
 			if (!chat || !this.visible()) return;
 			const room = this.rooms.find((row) => row.number === chat.number);
-			if (room && room.is_read) return;
+			const incoming = this.rows.filter((row) => row.type === "Incoming");
+			const newest = incoming.length ? incoming[incoming.length - 1].at : "";
+			// The cached chat list can be older than the messages: a newer incoming message always needs a new mark.
+			const known = chat.readThrough === undefined ? !!(room && room.is_read) : chat.readThrough === newest;
+			chat.readThrough = newest;
+			if (known) return;
 			post("mark_read", { number: chat.number }).then(() => hub.apps.forEach((app) => app.loadRooms(true))).catch(() => {});
 		}
 
@@ -538,7 +546,7 @@
 				el("span", { text: clock(date) }),
 				mark && el("span", { class: "sdwa-tick " + mark[1], title: mark[1] === "is-failed" ? t("failed") : null }, icon(mark[0]))
 			));
-			if (mark && mark[1] === "is-failed" && row.label === "Chat" && !row.local) {
+			if (row.can_retry && !row.local) {
 				bubble.append(el("div", {}, el("button", { type: "button", class: "sdwa-retry", text: t("retry"), onclick: () => this.retry(row) })));
 			}
 			if (row.reactions && row.reactions.length) bubble.append(el("span", { class: "sdwa-react", text: row.reactions.join(" ") }));
@@ -551,10 +559,17 @@
 
 		quoteBlock(quoted, jump) {
 			const line = summary(quoted.content_type, quoted.message, quoted.media_filename);
-			return el("button", { type: "button", class: "sdwa-quote", onclick: jump ? () => this.jump(quoted.name) : null },
+			return el("button", { type: "button", class: "sdwa-quote", onclick: jump ? () => this.jumpTo(quoted.name, JUMP_PAGES) : null },
 				el("b", { text: quoted.type === "Outgoing" ? t("you") : this.chat.name || showNumber(this.chat.number) }),
 				el("span", { text: line.text || t("message") })
 			);
+		}
+
+		// Scroll to a message; older pages are loaded until it is there.
+		jumpTo(name, pages) {
+			if (this.jump(name)) return Promise.resolve(true);
+			if (!this.moreRows || pages <= 0) return Promise.resolve(false);
+			return this.loadOlder().then(() => this.jumpTo(name, pages - 1));
 		}
 
 		jump(name) {
@@ -624,6 +639,7 @@
 				));
 			}
 			const settings = hub.settings || {};
+			this.hasText = false;
 			this.text = el("textarea", { class: "sdwa-text", rows: "1", placeholder: t("type"), "aria-label": t("type"), maxlength: String(settings.text_max || 4096), dir: "auto" });
 			this.sendButton = iconButton("mic", t("audio"), () => this.onSendClick(), "sdwa-send");
 			this.text.addEventListener("input", () => this.onType());
@@ -675,6 +691,7 @@
 
 		onSendClick(fromKey) {
 			const text = this.text.value.trim();
+			if (text && this.sending) return alertUser(t("busy"), "orange");
 			if (text) return this.send(text, null);
 			if (!fromKey) this.pick(((hub.settings || {}).audio_accept || []).join(","));
 		}
@@ -682,7 +699,7 @@
 		emojiMenu(event) {
 			this.openPop(this.foot, el("div", { class: "sdwa-emoji" }, EMOJI.map((symbol) =>
 				el("button", { type: "button", text: symbol, onclick: () => {
-					const at = this.text.selectionStart || this.text.value.length;
+					const at = this.text.selectionStart == null ? this.text.value.length : this.text.selectionStart;
 					this.text.value = this.text.value.slice(0, at) + symbol + this.text.value.slice(at);
 					this.text.focus();
 					this.text.selectionStart = this.text.selectionEnd = at + symbol.length;
@@ -727,6 +744,7 @@
 			else if (file.type.startsWith("video/")) view = el("video", { src: address, controls: true });
 			const caption = el("textarea", { class: "sdwa-text", rows: "1", placeholder: t("caption"), maxlength: "1024", dir: "auto", hidden: isAudio });
 			const go = () => {
+				if (this.sending) return alertUser(t("busy"), "orange");
 				close();
 				this.send(isAudio ? "" : caption.value.trim(), file);
 			};
@@ -822,7 +840,7 @@
 						if (search.value.trim() !== value) return;
 						const rows = (result && result.messages) || [];
 						hits.replaceChildren(...(rows.length ? rows.map((row) =>
-							el("button", { type: "button", class: "sdwa-hit", onclick: () => this.jump(row.name) && this.root.classList.contains("is-single") && this.info.remove() },
+							el("button", { type: "button", class: "sdwa-hit", onclick: () => this.jumpTo(row.name, JUMP_PAGES).then((found) => found && this.root.classList.contains("is-single") && this.info.remove()) },
 								el("small", { text: (row.type === "Outgoing" ? t("you") + " · " : "") + fullTime(row.at) }),
 								el("span", { class: "sdwa-body", text: summary(row.content_type, row.message, row.media_filename).text })
 							)) : [el("div", { class: "sdwa-muted", text: t("noHits") })]));

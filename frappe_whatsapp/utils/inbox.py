@@ -21,7 +21,7 @@ from frappe_whatsapp.utils import only_for_whatsapp_owner
 PAGE = 50
 MAX_PAGE = 200
 SEARCH_MAX = 100
-FILE_URL = re.compile(r"^/(private/)?files/(?!\.{1,2}$)[^/\\?#]+$")
+FILE_URL = re.compile(r"^/(private/)?files/(?!\.{1,2}\Z)[^/\\?#%\x00-\x1f]+\Z")
 # Characters that a stored number may carry besides digits (a number typed in Desk keeps its spaces).
 NUMBER_NOISE = "+ -()"
 
@@ -101,7 +101,8 @@ def _conversations(search=None, start=0, limit=PAGE, numbers=None):
 		.select(
 			number.as_("number"), Max(at).as_("last_at"), Count("*").as_("messages"),
 			Max(message.profile_name).as_("message_name"),
-			Max(Case().when(message.type == "Incoming", at)).as_("last_incoming_at"),
+			# A reaction is not a message: it does not open the reply window and does not make a chat unread.
+			Max(Case().when((message.type == "Incoming") & (Coalesce(message.content_type, "") != "reaction"), at)).as_("last_incoming_at"),
 		)
 		.where(number != "")
 		.groupby(number)

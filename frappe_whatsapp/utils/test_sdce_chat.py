@@ -7,6 +7,7 @@ from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import frappe
+import requests
 from frappe.utils import add_to_date, now_datetime
 from frappe.utils.password import set_encrypted_password
 from werkzeug.datastructures import FileStorage
@@ -246,7 +247,8 @@ class TestSDCEChat(IntegrationTestCase):
 	def test_profile_shows_names_dates_counts_and_linked_records_and_creates_nothing(self):
 		counts = lambda: tuple(frappe.db.count(doctype) for doctype in ("Contact", "WhatsApp Profiles", "User", "WhatsApp Message"))  # noqa: E731
 		before = counts()
-		frappe.db.set_value("User", OTHER_USER, "mobile_no", "0" + PEER_A[-9:], update_modified=False)
+		# Stored with spaces and a dash: the same mobile. The other user's number has the same last digits only.
+		frappe.db.set_value("User", OTHER_USER, "mobile_no", "0" + PEER_A[-9:-7] + " " + PEER_A[-7:-4] + "-" + PEER_A[-4:], update_modified=False)
 		frappe.db.set_value("User", PLAIN_USER, "mobile_no", "7" + PEER_A[-8:], update_modified=False)
 		with patch.object(chat, "LINK_SOURCES", (("User", "mobile_no", "full_name"),)):
 			result = chat.profile(f"+{PEER_A}")
@@ -383,8 +385,14 @@ class TestSDCEChat(IntegrationTestCase):
 		with patch("requests.post", return_value=refusal):
 			failed = chat.send(PEER_A, "hello again")
 		self.assertEqual(failed["status"], "Failed")
+		row_of = lambda name: next(row for row in chat.messages(PEER_A)["messages"] if row.name == name)  # noqa: E731
+		self.assertEqual(row_of(failed["name"]).can_retry, 1)
+		frappe.db.set_value("WhatsApp Message", failed["name"], "message_timestamp", add_to_date(now_datetime(), hours=-2), update_modified=False)
 		with patch("requests.post", return_value=graph_response({"messages": [{"id": "wamid.inbox_sent_again"}]})) as post:
 			result = chat.retry(failed["name"])
+			# The stored time is the time of the send that worked.
+			self.assertLess(abs((now_datetime() - row_of(failed["name"]).at).total_seconds()), 120)
+			self.assertEqual(row_of(failed["name"]).can_retry, 0)
 			self.assertEqual((result["ok"], result["status"], result["name"]), (True, "sent", failed["name"]))
 			self.assertEqual(post.call_args.kwargs["json"]["text"]["body"], "hello again")
 			# A message that went out is never sent twice.
@@ -393,6 +401,27 @@ class TestSDCEChat(IntegrationTestCase):
 			self.assertEqual(post.call_count, 1)
 		(row,) = self._sent()
 		self.assertEqual((row.status, row.message_id), ("sent", "wamid.inbox_sent_again"))
+
+	def test_a_request_without_an_answer_is_not_offered_for_retry(self):
+		with patch("requests.post", side_effect=requests.ReadTimeout("slow")):
+			result = chat.send(PEER_A, "maybe")
+		self.assertEqual((result["ok"], result["status"]), (False, "Unconfirmed"))
+		row = next(row for row in chat.messages(PEER_A)["messages"] if row.name == result["name"])
+		self.assertEqual(row.can_retry, 0)
+		with patch("requests.post") as post, self.assertRaises(frappe.ValidationError):
+			chat.retry(result["name"])
+		self.assertFalse(post.called)
+		# No connection at all: nothing went out, so the message can be sent again.
+		with patch("requests.post", side_effect=requests.ConnectionError("down")):
+			self.assertEqual(chat.send(PEER_A, "later")["status"], "Failed")
+
+	def test_a_reaction_does_not_open_the_window(self):
+		self._age("wamid.inbox_a3", 30)
+		self._incoming("wamid.inbox_r3", content_type="reaction", message="\U0001F44D", reply_to_message_id="wamid.inbox_a2")
+		self.assertEqual((self._room(PEER_A).window["open"], chat.messages(PEER_A)["window"]["open"], chat.profile(PEER_A)["window"]["open"]), (False, False, False))
+		with patch("requests.post") as post, self.assertRaises(frappe.ValidationError):
+			chat.send(PEER_A, "hello")
+		self.assertFalse(post.called)
 
 	def test_retry_is_refused_for_other_records_and_outside_the_window(self):
 		incoming = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")

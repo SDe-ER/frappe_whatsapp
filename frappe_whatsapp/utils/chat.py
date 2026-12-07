@@ -69,6 +69,8 @@ ROOM_FILTERS = ("unread", "media")
 MEDIA_CONTENT = ("image", "video", "audio", "document")
 # The tabs of the profile panel: tab -> content types.
 MEDIA_KINDS = {"media": ("image", "video"), "docs": ("document",), "links": ()}
+# The private file that media.store_original writes for a message: wa-<sha256 start>-<record suffix>.<extension>
+STORED_FILE = re.compile(r"^/private/files/wa-[0-9a-f]{24}-[A-Za-z0-9]{1,12}\.([a-z0-9]{2,5})\Z")
 LINK = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 LINKS_PER_MESSAGE = 5
 # ERP records that the profile panel may link to: (DocType, mobile field, title field).
@@ -80,13 +82,18 @@ LINK_SOURCES = (
 # A number is compared by its last digits: the same mobile is stored with and without the country code.
 LINK_DIGITS = 9
 LINK_MIN_DIGITS = 7
+LINK_QUERY_DIGITS = 4
 LINK_LIMIT = 10
+LINK_QUERY_LIMIT = 100
 EVENT_MESSAGE = "whatsapp_chat_message"
 EVENT_STATUS = "whatsapp_chat_status"
 
 
 class GraphError(Exception):
 	"""Meta refused the request or could not be reached."""
+
+	# True when the request went out and no answer came: the message may have been sent.
+	uncertain = False
 
 
 def _digits(number):
@@ -142,7 +149,7 @@ def _chat_state(chat):
 	incoming = (
 		frappe.qb.from_(message)
 		.select(at.as_("at"), message.whatsapp_account)
-		.where((number == chat) & (message.type == "Incoming"))
+		.where((number == chat) & (message.type == "Incoming") & (Coalesce(message.content_type, "") != "reaction"))
 		.orderby(at, order=Order.desc)
 		.limit(1)
 		.run(as_dict=True)
@@ -156,7 +163,7 @@ def _unread_numbers():
 	rows = (
 		frappe.qb.from_(message)
 		.select(number.as_("number"), Max(at).as_("last_incoming_at"))
-		.where((message.type == "Incoming") & (number != ""))
+		.where((message.type == "Incoming") & (number != "") & (Coalesce(message.content_type, "") != "reaction"))
 		.groupby(number)
 		.run(as_dict=True)
 	)
@@ -219,6 +226,8 @@ def _decorate(chat, rows):
 		row.quoted = quoted.get(row.reply_to_message_id) if cint(row.is_reply) else None
 		row.reactions = [emoji for emoji in reactions.get(row.message_id, {}).values() if emoji]
 		row.can_reply = 1 if row.message_id else 0
+		failed = row.type == "Outgoing" and row.label == "Chat" and str(row.status or "").lower() == "failed"
+		row.can_retry = 1 if failed and not row.message_id else 0
 		for key in ("message_id", "reply_to_message_id", "is_reply"):
 			row.pop(key, None)
 	return rows
@@ -229,7 +238,8 @@ def _linked(chat):
 	if len(chat) < LINK_MIN_DIGITS:
 		return []
 	tail = chat[-LINK_DIGITS:]
-	pattern = "%" + tail
+	# The stored number may have spaces or dashes: the query looks at its last digits, the full check is made here.
+	pattern = "%" + tail[-LINK_QUERY_DIGITS:]
 	found = {}
 
 	def add(doctype, name, title):
@@ -241,14 +251,14 @@ def _linked(chat):
 		meta = frappe.get_meta(doctype)
 		if not (meta.has_field(field) and meta.has_field(title)):
 			continue
-		rows = frappe.get_list(doctype, filters={field: ["like", pattern]}, fields=["name", field, title], limit=LINK_LIMIT)
+		rows = frappe.get_list(doctype, filters={field: ["like", pattern]}, fields=["name", field, title], limit=LINK_QUERY_LIMIT)
 		for row in rows:
 			if _digits(row.get(field)).endswith(tail):
 				add(doctype, row.name, row.get(title))
 	if frappe.has_permission("Contact", "read"):
 		contacts = frappe.get_list(
 			"Contact", or_filters={"mobile_no": ["like", pattern], "phone": ["like", pattern]},
-			fields=["name", "mobile_no", "phone"], limit=LINK_LIMIT,
+			fields=["name", "mobile_no", "phone"], limit=LINK_QUERY_LIMIT,
 		)
 		names = [row.name for row in contacts if _digits(row.mobile_no).endswith(tail) or _digits(row.phone).endswith(tail)]
 		if names:
@@ -478,6 +488,10 @@ def _graph(account, path, **kwargs):
 	url = f"{account.url}/{account.version}/{account.phone_id}/{path}"
 	try:
 		response = requests.post(url, headers=headers, timeout=HTTP_TIMEOUT, **kwargs)
+	except requests.ReadTimeout as error:
+		failure = GraphError(_("WhatsApp did not answer in time. The message may have been sent: check the phone."))
+		failure.uncertain = path == "messages"
+		raise failure from error
 	except requests.RequestException as error:
 		raise GraphError(_("WhatsApp could not be reached.")) from error
 	try:
@@ -546,20 +560,28 @@ def _reply_target(chat, reply_to):
 
 
 def _stored_upload(doc):
-	"""The file of a message that was stored when it was first sent."""
-	mime_type = doc.media_mime_type
+	"""The file of a message, as store_original wrote it when the message was first sent. Nothing else is read."""
+	missing = _("The file of this message is not stored. Attach it again.")
 	attach = doc.attach or ""
-	if mime_type not in MEDIA_TYPES or not attach.startswith("/private/files/") or not inbox.FILE_URL.match(attach):
-		frappe.throw(_("The file of this message is not stored. Attach it again."))
+	match = STORED_FILE.match(attach)
+	extension = match.group(1) if match else ""
+	mime_type = EXTENSION_TYPES.get(extension)
+	if not mime_type or extension not in media.SAFE_EXTENSIONS:
+		frappe.throw(missing)
+	# Only the message's own file: the File record that was attached to this record.
+	own = {"file_url": attach, "attached_to_doctype": "WhatsApp Message", "attached_to_name": doc.name, "is_private": 1}
 	path = frappe.get_site_path("private", "files", os.path.basename(attach))
-	if not os.path.isfile(path):
-		frappe.throw(_("The file of this message is not stored. Attach it again."))
+	content_type, limit = MEDIA_TYPES[mime_type]
+	if not frappe.db.exists("File", own) or not os.path.isfile(path) or os.path.getsize(path) > limit:
+		frappe.throw(missing)
+	# nosemgrep: frappe-security-file-traversal -- STORED_FILE allows one file name of our own pattern in private/files
 	with open(path, "rb") as handle:
 		data = handle.read()
-	extension = os.path.splitext(attach)[1].lstrip(".").lower()
+	if not data or hashlib.sha256(data).hexdigest() != doc.media_sha256:
+		frappe.throw(missing)
 	return frappe._dict(
 		data=data, file_name=doc.media_filename or os.path.basename(attach), mime_type=mime_type,
-		content_type=MEDIA_TYPES[mime_type][0], extension=extension,
+		content_type=content_type, extension=extension,
 	)
 
 
@@ -568,7 +590,8 @@ def _dispatch(doc, account, chat, text, upload, context_id):
 	try:
 		message_id = _deliver(account, chat, text, upload, context_id)
 	except GraphError as failure:
-		doc.db_set("status", "Failed", update_modified=False)
+		# "Unconfirmed" cannot be sent again from here: a second copy could reach the customer.
+		doc.db_set("status", "Unconfirmed" if failure.uncertain else "Failed", update_modified=False)
 		return str(failure)
 	doc.db_set({"message_id": message_id, "status": "sent"}, update_modified=False)
 	return None
@@ -610,6 +633,7 @@ def send(number: str, message: str | None = None, reply_to: str | None = None):
 	# The record exists before anything goes to Meta: a message is never sent without its audit record.
 	doc.status = "Sending"
 	doc.insert()
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- the audit record must survive whatever happens after Meta accepts
 	error = _dispatch(doc, account, chat, text, upload, context_id)
 	if upload is not None:
 		try:
@@ -628,17 +652,27 @@ def retry(name: str):
 	"""Send a failed message of this chat window again. The same rules as a first send apply."""
 	inbox._guard()
 	frappe.has_permission("WhatsApp Message", "create", throw=True)
+	# The row is locked until the status is stored: a second request for the same message waits, then is refused.
+	frappe.db.get_value("WhatsApp Message", str(name), "status", for_update=True)
 	doc = frappe.get_doc("WhatsApp Message", str(name))
 	if doc.type != "Outgoing" or doc.label != "Chat" or doc.message_id or str(doc.status or "").lower() != "failed":
 		frappe.throw(_("Only a failed message that was written here can be sent again."))
 	chat = _digits(doc.to)
 	account_name = _open_account(chat)
+	text = doc.message or ""
 	upload = None if doc.content_type == "text" else _stored_upload(doc)
-	_rate_limit()
-	doc.db_set("status", "Sending", update_modified=False)
-	account = frappe.get_doc("WhatsApp Account", account_name)
+	if not text and upload is None:
+		frappe.throw(_("There is nothing to send."))
 	context_id = doc.reply_to_message_id if cint(doc.is_reply) else None
-	error = _dispatch(doc, account, chat, doc.message or "", upload, context_id)
+	if context_id:
+		message, column, _at = inbox._table()
+		if not frappe.qb.from_(message).select(message.name).where((message.message_id == context_id) & (column == chat)).limit(1).run():
+			context_id = None
+	_rate_limit()
+	doc.db_set({"status": "Sending", "message_timestamp": now_datetime()}, update_modified=False)
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- releases the row lock with the new status before the request to Meta
+	account = frappe.get_doc("WhatsApp Account", account_name)
+	error = _dispatch(doc, account, chat, text, upload, context_id)
 	return {"ok": error is None, "error": error, "name": doc.name, "status": doc.status}
 
 
