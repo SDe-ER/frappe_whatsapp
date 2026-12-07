@@ -250,6 +250,9 @@ class TestSDCEChat(IntegrationTestCase):
 		# Stored with spaces and a dash: the same mobile. The other user's number has the same last digits only.
 		frappe.db.set_value("User", OTHER_USER, "mobile_no", "0" + PEER_A[-9:-7] + " " + PEER_A[-7:-4] + "-" + PEER_A[-4:], update_modified=False)
 		frappe.db.set_value("User", PLAIN_USER, "mobile_no", "7" + PEER_A[-8:], update_modified=False)
+		# The name that WhatsApp sent with the newest incoming message.
+		newest = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
+		frappe.db.set_value("WhatsApp Message", newest, "profile_name", "A", update_modified=False)
 		with patch.object(chat, "LINK_SOURCES", (("User", "mobile_no", "full_name"),)):
 			result = chat.profile(f"+{PEER_A}")
 		self.assertEqual(
