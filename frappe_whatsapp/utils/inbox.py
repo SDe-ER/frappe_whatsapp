@@ -21,13 +21,16 @@ from frappe_whatsapp.utils import only_for_whatsapp_owner
 PAGE = 50
 MAX_PAGE = 200
 SEARCH_MAX = 100
-FILE_URL = re.compile(r"^/(private/)?files/(?!\.{1,2}$)[^/\\?#]+$")
+FILE_URL = re.compile(r"^/(private/)?files/(?!\.{1,2}\Z)[^/\\?#%\x00-\x1f]+\Z")
 # Characters that a stored number may carry besides digits (a number typed in Desk keeps its spaces).
 NUMBER_NOISE = "+ -()"
 
 
 def _guard():
 	only_for_whatsapp_owner()
+	# Administrator holds every role by rule. The chats are for the user who was given the role, nobody else.
+	if frappe.session.user == "Administrator":
+		raise frappe.PermissionError
 	frappe.has_permission("WhatsApp Message", "read", throw=True)
 
 
@@ -83,15 +86,23 @@ def _matching_numbers(search):
 def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 	"""Chats, newest first: number, name, time, direction and text of the last message, message count."""
 	_guard()
+	return _conversations(search, start, limit)
+
+
+def _conversations(search=None, start=0, limit=PAGE, numbers=None):
+	"""The chat list. `numbers` limits it to those chats. The caller checks the access."""
 	search = _clean_search(search)
 	start, limit = _limits(start, limit)
+	if numbers is not None and not numbers:
+		return []
 	message, number, at = _table()
 	query = (
 		frappe.qb.from_(message)
 		.select(
 			number.as_("number"), Max(at).as_("last_at"), Count("*").as_("messages"),
 			Max(message.profile_name).as_("message_name"),
-			Max(Case().when(message.type == "Incoming", at)).as_("last_incoming_at"),
+			# A reaction is not a message: it does not open the reply window and does not make a chat unread.
+			Max(Case().when((message.type == "Incoming") & (Coalesce(message.content_type, "") != "reaction"), at)).as_("last_incoming_at"),
 		)
 		.where(number != "")
 		.groupby(number)
@@ -100,11 +111,13 @@ def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 		.limit(limit)
 		.offset(start)
 	)
+	if numbers is not None:
+		query = query.where(number.isin(list(numbers)))
 	if search:
-		numbers = _matching_numbers(search)
-		if not numbers:
+		matching = _matching_numbers(search)
+		if not matching:
 			return []
-		query = query.where(number.isin(numbers))
+		query = query.where(number.isin(matching))
 	chats = query.run(as_dict=True)
 	if not chats:
 		return []
@@ -114,7 +127,7 @@ def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 	last = {}
 	rows = (
 		frappe.qb.from_(message)
-		.select(number.as_("number"), at.as_("at"), message.type, message.content_type, message.message)
+		.select(number.as_("number"), at.as_("at"), message.type, message.content_type, message.message, message.status)
 		.where(number.isin(numbers) & at.isin([chat.last_at for chat in chats]))
 		.orderby(message.name)
 		.run(as_dict=True)
@@ -127,6 +140,7 @@ def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 			"name": names.get(chat.number) or chat.pop("message_name", None) or "",
 			"last_type": row.get("type"),
 			"last_content_type": row.get("content_type"),
+			"last_status": row.get("status"),
 			"last_message": (row.get("message") or "")[:140],
 		})
 		chat.pop("message_name", None)
@@ -149,8 +163,10 @@ def messages(number: str, start: int = 0, limit: int = PAGE, search: str | None 
 			message.name, message.type, message.content_type, message.message, at.as_("at"), message.status,
 			message.attach, message.media_status, message.media_mime_type, message.media_filename,
 			message.is_history, message.label, message.owner,
+			message.message_id, message.is_reply, message.reply_to_message_id,
 		)
-		.where(number_column == chat)
+		# A reaction is shown on the message it belongs to (chat.py), not as a message of its own.
+		.where((number_column == chat) & (Coalesce(message.content_type, "") != "reaction"))
 		.orderby(at, order=Order.desc)
 		.orderby(message.name, order=Order.desc)
 		.limit(limit)

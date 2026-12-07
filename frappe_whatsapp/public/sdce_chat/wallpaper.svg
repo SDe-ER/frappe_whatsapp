@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 420" width="420" height="420" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<!-- SDCE chat wallpaper. Drawn for this app: site and equipment doodles. -->
+<g transform="translate(22 26)"><path d="M4 30h34l6-12H22l-6 12M10 30v8h30v-8"/><circle cx="16" cy="42" r="5"/><circle cx="34" cy="42" r="5"/><path d="M44 18l14-12 10 8-6 10-8-4"/></g>
+<g transform="translate(150 18) rotate(12)"><path d="M6 26a18 18 0 0 1 36 0z"/><path d="M2 26h44M24 8v8"/></g>
+<g transform="translate(262 30)"><path d="M4 6h40a6 6 0 0 1 6 6v18a6 6 0 0 1-6 6H22l-10 9v-9H4a6 6 0 0 1-6-6V12a6 6 0 0 1 6-6z"/><path d="M10 17h28M10 25h18"/></g>
+<g transform="translate(352 40) rotate(-18)"><path d="M10 4a9 9 0 0 0-6 15l-2 26a5 5 0 0 0 10 0l-2-26a9 9 0 0 0 6-15l-5 6h-6z"/></g>
+<g transform="translate(70 118)"><path d="M14 2l4 40M26 2l-4 40M6 42h28M12 16h16M10 30h20"/></g>
+<g transform="translate(172 108)"><circle cx="20" cy="20" r="8"/><path d="M20 2v6M20 32v6M2 20h6M32 20h6M7 7l4 4M29 29l4 4M33 7l-4 4M11 29l-4 4"/></g>
+<g transform="translate(250 112) rotate(-8)"><path d="M2 30h24V10H2zM26 16h12l8 8v6H26"/><circle cx="12" cy="34" r="5"/><circle cx="36" cy="34" r="5"/><path d="M2 10l10-8 14 8"/></g>
+<g transform="translate(344 122)"><path d="M4 44V4h30M4 4l30 12M34 4v14"/><path d="M34 18v10a5 5 0 1 1-6-5"/><path d="M0 44h14"/></g>
+<g transform="translate(20 204) rotate(8)"><path d="M2 6h44v10H2zM2 16h22v10H2zM24 16h22v10H24zM2 26h44v10H2zM14 6v10M34 6v10M12 26v10M32 26v10"/></g>
+<g transform="translate(118 200)"><path d="M4 34l14-22 10 14 6-8 12 16z"/><circle cx="38" cy="8" r="5"/></g>
+<g transform="translate(206 196) rotate(-14)"><path d="M6 40l22-22M24 6l10 10M30 2l8 8-6 6-8-8z"/><path d="M4 36l6 6"/></g>
+<g transform="translate(296 204)"><path d="M2 8h34a5 5 0 0 1 5 5v14a5 5 0 0 1-5 5H18l-8 7v-7H2"/><circle cx="12" cy="20" r="1.5"/><circle cx="20" cy="20" r="1.5"/><circle cx="28" cy="20" r="1.5"/></g>
+<g transform="translate(366 216) rotate(20)"><path d="M12 2v16M4 10l8 8 8-8M2 26h20v10H2z"/></g>
+<g transform="translate(46 300)"><path d="M2 20c8-10 14-10 22 0s14 10 22 0M2 32c8-10 14-10 22 0s14 10 22 0"/></g>
+<g transform="translate(138 296) rotate(-6)"><path d="M4 24h26l8-14h8v20H4zM4 30h42"/><circle cx="12" cy="36" r="4"/><circle cx="26" cy="36" r="4"/><circle cx="40" cy="36" r="4"/><path d="M30 10L18 2 6 10"/></g>
+<g transform="translate(232 300)"><path d="M8 4h24l8 8v32H8zM32 4v8h8M14 22h20M14 30h20M14 38h12"/></g>
+<g transform="translate(318 292) rotate(10)"><path d="M22 4l18 32H4z"/><path d="M22 16v10"/><circle cx="22" cy="31" r="1"/></g>
+<g transform="translate(96 372) rotate(-10)"><path d="M2 12h40M8 12v22M36 12v22M2 34h40M22 12v22"/></g>
+<g transform="translate(196 366)"><circle cx="18" cy="18" r="14"/><path d="M18 9v9l7 4"/></g>
+<g transform="translate(290 370) rotate(6)"><path d="M2 22l10-16h20l10 16M2 22h42v10H2z"/><path d="M14 27h18"/></g>
+<g transform="translate(376 352)"><path d="M10 2c6 8 9 13 9 18a9 9 0 0 1-18 0c0-5 3-10 9-18z"/></g>
+<g transform="translate(4 124) rotate(-20)"><path d="M4 4h20v20H4zM24 12h10M34 6v12"/></g>
+</svg>

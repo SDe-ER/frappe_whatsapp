@@ -115,39 +115,50 @@ the GET handshake, whitelisting and the signup checks.
 backfill and original-bytes media.
 `frappe_whatsapp/utils/test_sdce_inbox.py` covers the inbox: access, grouping, search, file URLs and read-only calls.
 
-## Chat widget (SDCE, DEC-20261207-004)
+## WhatsApp chat (SDCE, DEC-20261207-005)
 
-A chat bubble on every Desk page and the page `whatsapp-inbox` show the WhatsApp chats and let the owner reply.
-The look and the flow follow [shridarpatil/whatsapp_chat](https://github.com/shridarpatil/whatsapp_chat) at commit
-`4ad3712528e9a56b536bccd190231663f04b8e7b`.
+A round launcher on every Desk page and the page `whatsapp-inbox` show the WhatsApp chats and let the owner reply.
+The interface has the layout of a messenger: chat list with search and filters, message area with a wallpaper,
+contact info panel, media viewer, light and dark colours, right-to-left and left-to-right.
 
-- Frontend: `frappe_whatsapp/public/whatsapp_chat/` holds a modified port of that project's frontend. Those two files
-  are under the GNU General Public License, version 2 (`LICENSE` and `NOTICE` in that directory). The rest of this
-  app stays MIT. The app has no build step: the files are plain JavaScript and CSS.
-- Backend: `frappe_whatsapp/utils/chat.py` is new code. No backend code of whatsapp_chat is used.
-- Access: every method needs the role "SDCE WhatsApp Owner". There is no guest method. For a user without the role
-  the script asks the server nothing and adds nothing to the page.
+- Frontend: `frappe_whatsapp/public/sdce_chat/` (`sdce_chat.js`, `sdce_chat.css`, `wallpaper.svg`). The files are
+  written for this app and are MIT like the rest of it. The wallpaper and the icons are drawn for this app; no
+  WhatsApp image, logo or code is used. An earlier port of another project's interface files (DEC-20261207-004)
+  was removed. The app has no build step: the files are plain JavaScript and CSS.
+- Backend: `frappe_whatsapp/utils/chat.py`.
+- Access: every method needs the role "SDCE WhatsApp Owner", given to the user. Administrator gets a permission
+  error like every other user without the role. There is no guest method. For a user without the role the script
+  asks the server nothing and adds nothing to the page.
 - Data: the existing WhatsApp Message records and their private files. No Contact, Customer, Supplier or
   "WhatsApp Contact" record is created. Names come from WhatsApp Profiles.
+- Contact info: names, first and last message time, message count, media, documents and links of the chat, and
+  "Linked in ERP": Employee, Customer and Supplier records with the same mobile number (the last 9 digits are
+  compared). The lookup reads with the permissions of the user and writes nothing. There is no profile photo,
+  "about" text or "last seen": the Cloud API does not give them.
 - Read state: `WhatsApp Profiles.last_read_at`. A read receipt goes to Meta only for an account with
-  "Allow auto read receipt" on.
-- Sending (`chat.send`, POST): only to a number that already has a chat, and only while the last Incoming message is
-  less than 24 hours old. Outside that time the method refuses and gives the reason. Templates are not sent. The
-  page asks for a confirmation before every send. 20 messages a minute for each user. A file goes to Meta as an
-  upload (not as a public link) and is stored as a private file with the same bytes. Allowed files: jpg, png, mp4,
-  3gp, aac, m4a, mp3, amr, ogg, pdf, Word, Excel, PowerPoint, txt, within Meta's size limits.
+  "Allow auto read receipt" on (off by default).
+- Sending (`chat.send`, POST): text, a reply to a message, or one file with a caption. Only to a number that already
+  has a chat, and only while the last Incoming message is less than 24 hours old. Outside that time the method
+  refuses, and the page shows the reason in place of the input. Templates are shown as disabled and are not sent.
+  20 messages a minute for each user. A file goes to Meta as an upload (not as a public link) and is stored as a
+  private file with the same bytes. Allowed files: jpg, png, mp4, 3gp, aac, m4a, mp3, amr, ogg, pdf, Word, Excel,
+  PowerPoint, txt, within Meta's size limits. The microphone button sends an audio file; it does not record.
+- Retry (`chat.retry`, POST): a message with status "Failed" that was written in the chat can be sent again. The
+  same rules as a first send apply.
 - Audit: the owner and the creation time of the stored message are the sender and the time. Messages sent from the
-  chat have the label "Chat". A message that Meta refuses is stored with status "Failed".
+  chat have the label "Chat". The record is stored before the request to Meta.
 - Realtime: the events `whatsapp_chat_message` and `whatsapp_chat_status` go only to enabled users who hold the role.
   An event carries the number and the record name, never the text. Imported history sends no event.
-- Sounds: the three sound names of whatsapp_chat (`chat-notification`, `chat-message-send`, `chat-message-receive`).
+- No job sends a message. Nothing is sent without a click or the Enter key of the owner.
 
 | Method | HTTP | What it does |
 |---|---|---|
 | `chat.settings` | GET | user name, sound switches, limits |
-| `chat.rooms` | GET | chats with read state and reply window |
-| `chat.messages` | GET | messages of one chat |
-| `chat.contacts` | GET | synced contacts for the "new chat" dialog |
+| `chat.rooms` | GET | chats with unread count and reply window; filters "unread" and "media" |
+| `chat.messages` | GET | messages of one chat, with the answered message and the reactions |
+| `chat.profile` | GET | contact info and linked ERP records |
+| `chat.chat_media` | GET | media, documents or links of one chat |
 | `chat.save_settings` | POST | store the sound switches |
 | `chat.mark_read` | POST | store the read mark |
-| `chat.send` | POST | send a text or a file |
+| `chat.send` | POST | send a text, a reply or a file |
+| `chat.retry` | POST | send a failed message again |
