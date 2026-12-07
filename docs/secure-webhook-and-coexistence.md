@@ -93,9 +93,24 @@ System Manager **and** `SDCE WhatsApp Owner`.
   (5 attempts failed). Each failure writes an Error Log row. The message record always stays.
 - An hourly job downloads `Pending` media. It waits between files and retries on HTTP 429 and 5xx.
 
+## Inbox (read only)
+
+Desk page `whatsapp-inbox` (`/desk/whatsapp-inbox`), for the role `SDCE WhatsApp Owner` only.
+
+- The page shows the chats by phone number, with the name from WhatsApp Profiles, and the messages of one chat.
+  History messages and live messages are in the same chat. The time is the original message time.
+- Search finds a chat by name, by number or by message text. The search box of a chat filters its messages.
+- Images, audio and video play from the private file of the message. Frappe checks the read permission on the
+  message before it serves the file.
+- The page cannot send. It has no send box, sends no read receipt and marks nothing as read.
+- Data comes from `frappe_whatsapp.utils.inbox.conversations` and `.messages`. Both accept `GET` only, need the owner
+  role and read permission on WhatsApp Message, and write nothing.
+- The page layout follows the Desk direction (RTL for Arabic). The page has its own Arabic labels.
+
 ## Tests
 
 `frappe_whatsapp/utils/test_sdce_webhook_security.py` covers signatures, scoping, idempotency, private media, echoes,
 the GET handshake, whitelisting and the signup checks.
 `frappe_whatsapp/utils/test_sdce_history_and_access.py` covers the access lock, history and contacts import, the
 backfill and original-bytes media.
+`frappe_whatsapp/utils/test_sdce_inbox.py` covers the inbox: access, grouping, search, file URLs and read-only calls.
