@@ -249,8 +249,8 @@ def _send_read_receipts(chat):
 def _rate_limit():
 	"""A fixed window, as in frappe.rate_limiter: the counter starts with the first send and ends after the window."""
 	key = frappe.cache.make_key(f"frappe_whatsapp:chat_send:{frappe.session.user}")
+	# nosemgrep: frappe-cache-breaks-multitenancy -- the key is made by make_key, so it belongs to this site
 	if not frappe.cache.get(key):
-		# nosemgrep: frappe-cache-breaks-multitenancy -- the key is made by make_key, so it belongs to this site
 		frappe.cache.setex(key, SEND_LIMIT_SECONDS, 0)
 	if cint(frappe.cache.incrby(key, 1)) > SEND_LIMIT:
 		frappe.throw(_("Too many messages. Wait one minute."), frappe.TooManyRequestsError)
