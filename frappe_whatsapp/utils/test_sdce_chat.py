@@ -170,6 +170,14 @@ class TestSDCEChat(IntegrationTestCase):
 		self.assertEqual(chat.mark_read(STRANGER), {"receipts": 0})
 		self.assertFalse(frappe.db.exists("WhatsApp Profiles", {"number": STRANGER}))
 
+	def test_a_chat_without_a_profile_can_be_marked_as_read(self):
+		for name in frappe.get_all("WhatsApp Profiles", filters={"number": ["in", [PEER_B, f"+{PEER_B}"]]}, pluck="name"):
+			frappe.delete_doc("WhatsApp Profiles", name, force=True, ignore_permissions=True)
+		self.assertEqual(self._room(PEER_B).is_read, 0)
+		chat.mark_read(PEER_B)
+		self.assertEqual(self._room(PEER_B).is_read, 1)
+		self.assertEqual(frappe.db.count("WhatsApp Profiles", {"number": PEER_B}), 1)
+
 	def test_a_new_incoming_message_makes_the_chat_unread_again(self):
 		chat.mark_read(PEER_A)
 		name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
@@ -307,6 +315,9 @@ class TestSDCEChat(IntegrationTestCase):
 			request.files = {"file": FileStorage(stream=BytesIO(data), filename=name)}
 			return request
 
+		with patch.object(frappe.local, "request", request_with("r" * 200 + ".PDF", b"abc"), create=True):
+			found = chat._uploaded_file()
+		self.assertEqual((found.extension, len(found.file_name), found.file_name[-4:]), ("pdf", 140, ".PDF"))
 		for name in ("run.exe", "page.html", "drawing.svg", "script.js", "noextension", "photo.jpg.php"):
 			with patch.object(frappe.local, "request", request_with(name, b"abc"), create=True):
 				with self.assertRaises(frappe.ValidationError, msg=name):

@@ -73,7 +73,7 @@ class GraphError(Exception):
 
 
 def _digits(number):
-	return re.sub(r"\D", "", str(number or ""))
+	return re.sub(r"[^0-9]", "", str(number or ""))
 
 
 def _user_settings():
@@ -86,8 +86,14 @@ def _read_marks(numbers=None):
 	if numbers is not None:
 		if not numbers:
 			return {}
-		query = query.where(profile.number.isin(numbers))
-	return {row.number: row.last_read_at for row in query.run(as_dict=True) if row.number}
+		query = query.where(profile.number.isin(list(numbers) + [f"+{number}" for number in numbers]))
+	marks = {}
+	for row in query.run(as_dict=True):
+		# A profile number may be stored with a "+" or spaces; the chat number has digits only.
+		number = _digits(row.number)
+		if number and row.last_read_at and (number not in marks or row.last_read_at > marks[number]):
+			marks[number] = row.last_read_at
+	return marks
 
 
 def _is_read(last_incoming_at, read_at):
@@ -204,14 +210,17 @@ def mark_read(number: str):
 	chat = _digits(number)
 	if not chat:
 		return {"receipts": 0}
-	profile = frappe.db.get_value("WhatsApp Profiles", {"number": chat}, "name")
-	if profile:
+	profiles = frappe.get_all("WhatsApp Profiles", filters={"number": ["in", [chat, f"+{chat}"]]}, pluck="name")
+	for profile in profiles:
 		frappe.db.set_value("WhatsApp Profiles", profile, "last_read_at", now_datetime(), update_modified=False)
+	if not profiles and _chat_state(chat).exists:
+		# A chat without a profile (deleted, or stored in another form) gets one, so that its read mark can be kept.
+		frappe.get_doc({"doctype": "WhatsApp Profiles", "number": chat, "last_read_at": now_datetime()}).insert()
 	return {"receipts": _send_read_receipts(chat)}
 
 
 def _send_read_receipts(chat):
-	"""Read receipts for the newest unread live messages, only for accounts that allow them."""
+	"""A read receipt for the newest live message, only for accounts that allow it. Meta marks the earlier ones."""
 	allowed = frappe.get_all("WhatsApp Account", filters={"allow_auto_read_receipt": 1, "status": "Active"}, pluck="name")
 	if not allowed:
 		return 0
@@ -223,7 +232,7 @@ def _send_read_receipts(chat):
 		},
 		fields=["name", "status"],
 		order_by="creation desc",
-		limit=10,
+		limit=1,
 	)
 	sent = 0
 	for row in rows:
@@ -238,11 +247,12 @@ def _send_read_receipts(chat):
 
 
 def _rate_limit():
-	key = f"frappe_whatsapp:chat_send:{frappe.session.user}"
-	count = cint(frappe.cache.get_value(key))
-	if count >= SEND_LIMIT:
+	"""A fixed window, as in frappe.rate_limiter: the counter starts with the first send and ends after the window."""
+	key = frappe.cache.make_key(f"frappe_whatsapp:chat_send:{frappe.session.user}")
+	if not frappe.cache.get(key):
+		frappe.cache.setex(key, SEND_LIMIT_SECONDS, 0)
+	if cint(frappe.cache.incrby(key, 1)) > SEND_LIMIT:
 		frappe.throw(_("Too many messages. Wait one minute."), frappe.TooManyRequestsError)
-	frappe.cache.set_value(key, count + 1, expires_in_sec=SEND_LIMIT_SECONDS)
 
 
 def _uploaded_file():
@@ -251,8 +261,9 @@ def _uploaded_file():
 	upload = request.files.get("file") if request is not None and getattr(request, "files", None) else None
 	if upload is None:
 		return None
-	file_name = os.path.basename((upload.filename or "").replace("\\", "/"))[:140]
-	extension = os.path.splitext(file_name)[1].lstrip(".").lower()
+	stem, dot_extension = os.path.splitext(os.path.basename((upload.filename or "").replace("\\", "/")))
+	file_name = stem[: 140 - len(dot_extension)] + dot_extension
+	extension = dot_extension.lstrip(".").lower()
 	mime_type = EXTENSION_TYPES.get(extension)
 	if not mime_type or extension not in media.SAFE_EXTENSIONS:
 		frappe.throw(_("This file type cannot be sent on WhatsApp."))
@@ -351,16 +362,17 @@ def send(number: str, message: str | None = None, confirmed: int = 0):
 		"whatsapp_account": account_name, "message_timestamp": now_datetime(), "label": "Chat",
 	})
 	doc.flags.skip_meta_send = True  # the request to Meta is made here, once, and never by the controller
-	error = None
-	try:
-		doc.message_id = _deliver(account, chat, text, upload)
-		doc.status = "sent"
-	except GraphError as failure:
-		error = str(failure)
-		doc.status = "Failed"
 	if upload is not None:
 		doc.update({"media_mime_type": upload.mime_type, "media_filename": upload.file_name})
+	# The record exists before anything goes to Meta: a message is never sent without its audit record.
+	doc.status = "Sending"
 	doc.insert()
+	error = None
+	try:
+		doc.db_set({"message_id": _deliver(account, chat, text, upload), "status": "sent"}, update_modified=False)
+	except GraphError as failure:
+		error = str(failure)
+		doc.db_set("status", "Failed", update_modified=False)
 	if upload is not None:
 		try:
 			sha_hex = hashlib.sha256(upload.data).hexdigest()

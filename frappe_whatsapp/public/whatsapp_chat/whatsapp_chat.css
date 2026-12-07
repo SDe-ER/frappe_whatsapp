@@ -312,6 +312,7 @@
 .chat-page .chat-page-side { width: 360px; max-width: 100%; flex: none; border-inline-end: 1px solid var(--dark-border-color); }
 .chat-page .chat-page-main { flex: 1; min-width: 0; position: relative; }
 .chat-page .chat-header .chat-back-button { display: none; }
+.chat-page .chat-header .chat-thread-search { max-width: 220px; height: 28px; font-size: 0.8125rem; }
 .chat-page .chat-space .chat-space-container .message-bubble { max-width: min(78%, 560px); }
 .chat-page .chat-space .chat-space-container .chat-image { max-height: 320px; }
 @media (max-width: 768px) {

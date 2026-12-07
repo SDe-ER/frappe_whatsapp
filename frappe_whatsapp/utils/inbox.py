@@ -137,7 +137,7 @@ def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 def messages(number: str, start: int = 0, limit: int = PAGE, search: str | None = None):
 	"""Messages of one chat, newest first. With search: only the messages whose text contains it."""
 	_guard()
-	chat = re.sub(r"\D", "", str(number or ""))
+	chat = re.sub(r"[^0-9]", "", str(number or ""))
 	if not chat:
 		return []
 	search = _clean_search(search)

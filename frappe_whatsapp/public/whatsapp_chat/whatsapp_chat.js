@@ -8,7 +8,7 @@
  *
  * Changed by SDCE on 2026-12-07 (DEC-20261207-004):
  * - one plain script instead of ES modules; no build step and no import of moment;
- * - every call goes to frappe_whatsapp.utils.chat (owner role on the server); no guest flow, no guest form;
+ * - every call goes to the new server module utils/chat.py (owner role on the server); no guest flow, no guest form;
  * - text from a message or a contact is always put on the page as text, never as markup;
  * - chats come from WhatsApp Message records; no WhatsApp Contact record; unread state from the server;
  * - sending asks for a confirmation and is blocked outside Meta's 24-hour window, with the reason shown;
@@ -46,6 +46,7 @@
 		Settings: "الإعدادات",
 		"Search conversation": "بحث في المحادثات",
 		"Go Back": "رجوع",
+		"Search in this chat": "بحث في هذه المحادثة",
 		"Type message": "اكتب رسالة",
 		"Enable Message Tone": "تشغيل نغمة الرسائل",
 		"Enable Notifications": "تشغيل الإشعارات",
@@ -80,6 +81,7 @@
 		"Reply is closed: the customer's last message is older than {0} hours.": "الرد مغلق: آخر رسالة من العميل أقدم من {0} ساعة.",
 		"Reply is closed: this number has no chat yet.": "الرد مغلق: لا توجد محادثة مع هذا الرقم بعد.",
 		"Reply is open until {0}": "الرد متاح حتى {0}",
+		Sending: "جارٍ الإرسال",
 		Sent: "أُرسلت",
 		Delivered: "وصلت",
 		Read: "قُرئت",
@@ -159,6 +161,14 @@
 		return pad(date.getDate()) + "/" + pad(date.getMonth() + 1) + "/" + date.getFullYear();
 	}
 
+	// The time, and the date as well when it is not today.
+	function get_date_and_time(value) {
+		const date = as_date(value);
+		const time = get_time(value);
+		if (day_key(date) === day_key(new Date())) return time;
+		return time + " " + pad(date.getDate()) + "/" + pad(date.getMonth() + 1) + "/" + date.getFullYear();
+	}
+
 	function scroll_to_bottom($element) {
 		if ($element && $element.length) $element.stop().animate({ scrollTop: $element[0].scrollHeight }, 300);
 	}
@@ -201,6 +211,13 @@
 			this.started = true;
 			frappe.realtime.on("whatsapp_chat_message", (res) => this.on_message(res || {}));
 			frappe.realtime.on("whatsapp_chat_status", (res) => this.lists.forEach((list) => list.on_status(res || {})));
+			// A chat that got a message while the browser tab was hidden is marked as read when the user comes back.
+			document.addEventListener("visibilitychange", () => {
+				if (document.hidden) return;
+				this.lists.forEach((list) => {
+					if (list.chat_space && list.chat_space.unseen && list.is_showing(list.chat_space.profile.number)) list.chat_space.mark_read();
+				});
+			});
 			setInterval(() => {
 				if (!document.hidden && this.lists.some((list) => list.is_visible())) this.refresh();
 			}, REFRESH_MS);
@@ -213,7 +230,7 @@
 			$(".chat-notification-count").text(this.unread > 0 ? this.unread : "");
 		},
 		on_message(res) {
-			const open = this.lists.some((list) => list.is_showing(res.number));
+			const open = !document.hidden && this.lists.some((list) => list.is_showing(res.number));
 			this.refresh().then(() => {
 				if (res.type !== "Incoming") return;
 				play("chat-message-receive", "enable_message_tone");
@@ -448,6 +465,8 @@
 			this.window = { open: false };
 			this.exists = true;
 			this.sending = false;
+			this.search = "";
+			this.unseen = false;
 			this.setup();
 		}
 
@@ -473,6 +492,19 @@
 				.append(el("div", "chat-profile-name", title).attr("dir", "auto"))
 				.append(el("div", "chat-profile-number", "+" + this.profile.number).attr("dir", "ltr"))
 				.appendTo(this.$header);
+			if (!this.chat_list.is_page) return;
+			// The inbox page keeps its search inside one chat.
+			let timer = null;
+			const $search = el("input", "form-control chat-thread-search")
+				.attr({ type: "search", placeholder: t("Search in this chat"), dir: "auto" })
+				.appendTo(this.$header);
+			$search.on("input", () => {
+				clearTimeout(timer);
+				timer = setTimeout(() => {
+					this.search = ($search.val() || "").trim();
+					this.load(true);
+				}, 400);
+			});
 		}
 
 		setup_actions() {
@@ -512,7 +544,7 @@
 			let note = "";
 			if (!this.exists) note = t("Reply is closed: this number has no chat yet.");
 			else if (!this.window.open) note = t("Reply is closed: the customer's last message is older than {0} hours.", [hours]);
-			else if (this.window.ends_at) note = t("Reply is open until {0}", [get_date_from_now(this.window.ends_at, "room")]);
+			else if (this.window.ends_at) note = t("Reply is open until {0}", [get_date_and_time(this.window.ends_at)]);
 			const open = Boolean(this.exists && this.window.open);
 			this.$window_note.text(note).toggleClass("closed", !open);
 			this.$chat_actions.toggleClass("disabled", !open);
@@ -522,7 +554,7 @@
 		load(reset) {
 			const ticket = ++this.ticket;
 			const start = reset ? 0 : this.rows.length;
-			return get("messages", { number: this.profile.number, start: start, limit: PAGE }).then(
+			return get("messages", { number: this.profile.number, start: start, limit: PAGE, search: this.search }).then(
 				(res) => {
 					if (ticket !== this.ticket || !res) return;
 					const rows = res.messages || [];
@@ -541,7 +573,7 @@
 		// The newest page again: new messages are added and the status marks of loaded messages are renewed.
 		refresh() {
 			const ticket = this.ticket;
-			return get("messages", { number: this.profile.number, start: 0, limit: PAGE }).then((res) => {
+			return get("messages", { number: this.profile.number, start: 0, limit: PAGE, search: this.search }).then((res) => {
 				if (ticket !== this.ticket || !res) return;
 				const fresh_rows = res.messages || [];
 				const by_name = {};
@@ -566,7 +598,10 @@
 			});
 		}
 
+		// Nothing is marked as read, and no read receipt can go out, while the browser tab is hidden.
 		mark_read() {
+			this.unseen = document.hidden;
+			if (this.unseen) return Promise.resolve(null);
 			const room = this.chat_list.find_room(this.profile.number);
 			if (room) room.set_as_read();
 			return post("mark_read", { number: this.profile.number }).catch(() => null);
@@ -578,7 +613,7 @@
 
 		status_mark(row) {
 			const status = (row.status || "").toLowerCase();
-			const marks = { sent: ["✓", "Sent"], success: ["✓", "Sent"], delivered: ["✓✓", "Delivered"], read: ["✓✓", "Read"], failed: ["!", "Failed"] };
+			const marks = { sending: ["…", "Sending"], sent: ["✓", "Sent"], success: ["✓", "Sent"], delivered: ["✓✓", "Delivered"], read: ["✓✓", "Read"], failed: ["!", "Failed"] };
 			const mark = marks[status];
 			if (!mark) return null;
 			return el("span", "message-status status-" + status, mark[0]).attr("title", t(mark[1]));
@@ -946,7 +981,8 @@
 	$(function () {
 		if (!("desk" in frappe) && !frappe.boot) return;
 		frappe.WhatsAppChat.ready().then((allowed) => {
-			if (allowed && !frappe.WhatsAppChat.app) frappe.WhatsAppChat.app = new Chat();
+			// Administrator gets no realtime event (see owner_users), so it gets no bubble; the inbox page still opens.
+			if (allowed && frappe.session.user !== "Administrator" && !frappe.WhatsAppChat.app) frappe.WhatsAppChat.app = new Chat();
 		});
 	});
 })();
