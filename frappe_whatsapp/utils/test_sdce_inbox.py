@@ -27,7 +27,10 @@ def history_payload():
 			text(PEER_A, "wamid.inbox_a1", 1780000000, "old quote 100% <b>final</b>"),
 			text(PEER_A, "wamid.inbox_a2", 1780000060, "our price list", from_me=True),
 		]},
-		{"id": PEER_B, "messages": [text(PEER_B, "wamid.inbox_b1", 1780005000, "second chat_x")]},
+		{"id": PEER_B, "messages": [
+			text(PEER_B, "wamid.inbox_b0", 1780004000, "folder C:\\temp, it's ready"),
+			text(PEER_B, "wamid.inbox_b1", 1780005000, "second chat_x"),
+		]},
 	]}]})
 
 
@@ -62,12 +65,14 @@ class TestSDCEInbox(IntegrationTestCase):
 
 	def setUp(self):
 		frappe.set_user("Administrator")
+		self.logs = []
 		for payload, fields in (
 			(contacts_payload(), history.HISTORY_FIELDS), (history_payload(), history.HISTORY_FIELDS),
 			(live_payload(), history.LIVE_FIELDS),
 		):
 			log = frappe.get_doc({"doctype": "WhatsApp Notification Log", "template": "Webhook", "meta_data": json.dumps(payload)})
 			log.insert(ignore_permissions=True)
+			self.logs.append(log.name)
 			history.process_log(log.name, fields=fields)
 		frappe.set_user(OWNER_USER)
 
@@ -78,7 +83,7 @@ class TestSDCEInbox(IntegrationTestCase):
 			frappe.delete_doc("WhatsApp Message", name, force=True, ignore_permissions=True)
 		for name in frappe.get_all("WhatsApp Profiles", filters={"number": ["in", [PEER_A, PEER_B]]}, pluck="name"):
 			frappe.delete_doc("WhatsApp Profiles", name, force=True, ignore_permissions=True)
-		for name in frappe.get_all("WhatsApp Notification Log", filters={"template": "Webhook"}, pluck="name"):
+		for name in self.logs:
 			frappe.delete_doc("WhatsApp Notification Log", name, force=True, ignore_permissions=True)
 		for key in frappe.cache.keys("*frappe_whatsapp:wamid:wamid.inbox_*"):
 			frappe.cache.delete(key)
@@ -100,7 +105,7 @@ class TestSDCEInbox(IntegrationTestCase):
 		self.assertEqual((first.number, first.name, first.messages), (PEER_A, "Ahmed Supplier", 3))
 		self.assertEqual((first.last_message, first.last_type), ("live hello", "Incoming"))
 		self.assertEqual(str(first.last_at), str(frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "message_timestamp")))
-		self.assertEqual((second.number, second.messages, second.last_message), (PEER_B, 1, "second chat_x"))
+		self.assertEqual((second.number, second.messages, second.last_message), (PEER_B, 2, "second chat_x"))
 
 	def test_history_and_live_messages_are_one_thread(self):
 		rows = inbox.messages(f"+{PEER_A}")
@@ -109,6 +114,7 @@ class TestSDCEInbox(IntegrationTestCase):
 		self.assertEqual([row.is_history for row in rows], [0, 1, 1])
 		self.assertEqual([row.message for row in inbox.messages(PEER_A, start=1, limit=1)], ["our price list"])
 		self.assertEqual([row.message for row in inbox.messages(PEER_A, search="PRICE")], ["our price list"])
+		self.assertEqual(len(inbox.messages("+1 (555) 010-2222")), 2)
 		self.assertEqual(inbox.messages(""), [])
 		self.assertEqual(inbox.messages("15550109999"), [])
 
@@ -123,16 +129,34 @@ class TestSDCEInbox(IntegrationTestCase):
 		self.assertEqual(numbers("100%"), [PEER_A])
 		self.assertEqual(numbers("chat_x"), [PEER_B])
 		self.assertEqual(numbers("second_chat"), [])
+		self.assertEqual(numbers("C:\\temp"), [PEER_B])
+		self.assertEqual(numbers("it's ready"), [PEER_B])
+		self.assertEqual(numbers("' or '1'='1"), [])
+		self.assertEqual([row.message for row in inbox.messages(PEER_B, search="C:\\")], ["folder C:\\temp, it's ready"])
 		self.assertEqual(numbers("no such text anywhere 7f3a"), [])
 		# A text search still shows the whole chat summary, not only the matching message.
 		self.assertEqual(self._chats(search="old quote")[0].messages, 3)
+
+	def test_a_number_typed_with_spaces_is_the_same_chat(self):
+		name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a2"}, "name")
+		frappe.db.set_value("WhatsApp Message", name, "to", "+1 (555) 010-1111", update_modified=False)
+		self.assertEqual(self._chats(limit=200)[0].messages, 3)
+		self.assertEqual(len(inbox.messages(PEER_A)), 3)
+		self.assertEqual(self._chats(search="555 010 1111")[0].number, PEER_A)
+
+	def test_plain_text_is_not_stripped(self):
+		name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
+		frappe.db.set_value("WhatsApp Message", name, "message", "price <100 and >50 ok", update_modified=False)
+		self.assertEqual(self._chats(limit=200)[0].last_message, "price <100 and >50 ok")
+		self.assertEqual(inbox.messages(PEER_A)[0].message, "price <100 and >50 ok")
 
 	def test_only_site_file_urls_are_returned(self):
 		name = frappe.db.get_value("WhatsApp Message", {"message_id": "wamid.inbox_a3"}, "name")
 		for url, expected in (
 			("/private/files/wa-abc-123.jpg", "/private/files/wa-abc-123.jpg"), ("/files/a.pdf", "/files/a.pdf"),
 			("https://example.com/a.jpg", None), ("//example.com/a.jpg", None), ("javascript:alert(1)", None),
-			("/private/files/../../site_config.json", None), ("/api/method/logout", None),
+			("/private/files/../../site_config.json", None), ("/api/method/logout", None), ("/files/..", None),
+			("/private/files/.", None),
 		):
 			frappe.db.set_value("WhatsApp Message", name, "attach", url, update_modified=False)
 			self.assertEqual(inbox.messages(PEER_A)[0].attach, expected, url)

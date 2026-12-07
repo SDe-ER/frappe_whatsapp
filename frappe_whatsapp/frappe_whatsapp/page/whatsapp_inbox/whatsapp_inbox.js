@@ -62,12 +62,12 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 	const day_text = (value) => as_date(value).toLocaleDateString(locale, { year: "numeric", month: "short", day: "numeric" });
 	const when_text = (value) => (day_of(value) === frappe.datetime.get_today() ? time_text(value) : day_text(value));
 	const chat_title = (chat) => chat.name || "+" + chat.number;
-	const safe_url = (url) => (/^\/(private\/)?files\/[^/\\?#]+$/.test(url || "") ? url : null);
+	const safe_url = (url) => (/^\/(private\/)?files\/(?!\.{1,2}$)[^/\\?#]+$/.test(url || "") ? url : null);
 
 	function preview(chat) {
 		const kind = KIND[chat.last_content_type];
 		let text = chat.last_message === PLACEHOLDER ? t("Media not available") : chat.last_message;
-		if (!text && kind) text = t(kind);
+		if (!text) text = kind ? t(kind) : chat.last_content_type && chat.last_content_type !== "text" ? "[" + chat.last_content_type + "]" : "";
 		return (chat.last_type === "Outgoing" ? t("You") + ": " : "") + (text || "");
 	}
 
@@ -84,18 +84,27 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 			$row.appendTo($chats);
 		});
 		if (!state.chats_done) {
-			el("button", "btn btn-default btn-xs wa-more", t("More chats")).on("click", () => load_chats(false)).appendTo(el("div", "wa-empty").appendTo($chats));
+			el("button", "btn btn-default btn-xs wa-more", t("More chats")).on("click", () => load_chats("more")).appendTo(el("div", "wa-empty").appendTo($chats));
 		}
 	}
 
-	function load_chats(reset) {
+	// Rows from the server replace the loaded rows of the same chat; the list stays newest first.
+	function merge_chats(rows) {
+		const fresh = new Set(rows.map((chat) => chat.number));
+		state.chats = state.chats.filter((chat) => !fresh.has(chat.number)).concat(rows);
+		state.chats.sort((a, b) => (a.last_at < b.last_at ? 1 : a.last_at > b.last_at ? -1 : a.number < b.number ? -1 : 1));
+	}
+
+	// mode "reset": a new list. "more": the next page. "refresh": the newest page, merged into the loaded list.
+	function load_chats(mode) {
 		const search = state.chat_search;
-		const start = reset ? 0 : state.chats.length;
-		const limit = reset ? Math.max(PAGE, Math.min(state.chats.length, 200)) : PAGE;
-		return get("conversations", { search: search, start: start, limit: limit }).then((rows) => {
+		const start = mode === "more" ? state.chats.length : 0;
+		return get("conversations", { search: search, start: start, limit: PAGE }).then((rows) => {
 			if (search !== state.chat_search) return;
-			state.chats = reset ? rows : state.chats.concat(rows);
-			state.chats_done = rows.length < limit;
+			if (mode === "reset") state.chats = [];
+			merge_chats(rows);
+			if (mode !== "refresh") state.chats_done = rows.length < PAGE;
+			if (state.active) state.active = state.chats.find((chat) => chat.number === state.active.number) || state.active;
 			render_chats();
 		});
 	}
@@ -121,6 +130,7 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 		if ($media) $msg.append($media);
 		if (row.message === PLACEHOLDER) el("div", "wa-text muted", t("Media not available")).appendTo($msg);
 		else if (row.message) el("div", "wa-text", row.message).attr("dir", "auto").appendTo($msg);
+		else if (!$media) el("div", "wa-text muted", KIND[row.content_type] ? t(KIND[row.content_type]) : "[" + (row.content_type || "?") + "]").appendTo($msg);
 		el("div", "wa-meta", time_text(row.at)).attr("title", frappe.datetime.str_to_user(row.at)).appendTo($msg);
 		return $msg;
 	}
@@ -172,15 +182,18 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 
 	function open_chat(chat) {
 		state.active = chat;
+		state.rows = [];
+		state.thread_done = true;
 		state.thread_search = state.chat_search;
 		$thread_search.val(state.thread_search);
 		$title.empty().append(el("b", null, chat_title(chat)).attr("dir", "auto"), el("small", "text-muted", "+" + chat.number).attr("dir", "ltr"));
 		$head.css("display", "flex");
 		$root.addClass("open");
 		render_chats();
+		render_thread(false);
 		load_thread(true).then((rows) => {
 			// The chat matched the search by its name or number, not by a message text: show the whole chat.
-			if (rows && !rows.length && state.thread_search && state.active === chat) {
+			if (rows && !rows.length && state.thread_search && state.active.number === chat.number) {
 				state.thread_search = "";
 				$thread_search.val("");
 				load_thread(true);
@@ -189,12 +202,12 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 	}
 
 	function refresh() {
-		load_chats(true);
+		load_chats("refresh");
 		if (!state.active || state.thread_search) return;
 		const chat = state.active;
 		const ticket = state.ticket;
 		get("messages", { number: chat.number, start: 0, limit: PAGE }).then((rows) => {
-			if (ticket !== state.ticket || state.active !== chat) return;
+			if (ticket !== state.ticket || state.active.number !== chat.number) return;
 			const known = new Set(state.rows.map((row) => row.name));
 			const fresh = rows.filter((row) => !known.has(row.name));
 			if (!fresh.length) return;
@@ -214,7 +227,7 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 	};
 	$chat_search.on("input", debounce(() => {
 		state.chat_search = ($chat_search.val() || "").trim();
-		load_chats(true);
+		load_chats("reset");
 	}));
 	$thread_search.on("input", debounce(() => {
 		if (!state.active) return;
@@ -225,7 +238,7 @@ frappe.pages["whatsapp-inbox"].on_page_load = function (wrapper) {
 	page.set_secondary_action(t("Refresh"), refresh);
 
 	render_thread(false);
-	load_chats(true);
+	load_chats("reset");
 	setInterval(() => {
 		if (!document.hidden && frappe.get_route()[0] === "whatsapp-inbox") refresh();
 	}, REFRESH_MS);

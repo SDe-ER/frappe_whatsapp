@@ -6,12 +6,14 @@ Data source of the Desk page "whatsapp-inbox". Rules:
 - A chat is the other party's number: `from` of an Incoming message, `to` of an Outgoing one. History and live
   messages are rows of the same DocType, so they are in the same chat.
 - Time is the original message time (message_timestamp); rows stored before that field existed use creation.
+- Access is by role only, for the one owner. User Permissions and shares are not applied: a user either sees every
+  chat of every account or nothing.
 """
 import re
 
 import frappe
-from frappe.utils import cint, strip_html
-from pypika import Case, Order
+from frappe.utils import cint
+from pypika import Case, Field, Order
 from pypika.functions import Coalesce, Count, Max, Replace
 
 from frappe_whatsapp.utils import only_for_whatsapp_owner
@@ -19,7 +21,9 @@ from frappe_whatsapp.utils import only_for_whatsapp_owner
 PAGE = 50
 MAX_PAGE = 200
 SEARCH_MAX = 100
-FILE_URL = re.compile(r"^/(private/)?files/[^/\\?#]+$")
+FILE_URL = re.compile(r"^/(private/)?files/(?!\.{1,2}$)[^/\\?#]+$")
+# Characters that a stored number may carry besides digits (a number typed in Desk keeps its spaces).
+NUMBER_NOISE = "+ -()"
 
 
 def _guard():
@@ -30,9 +34,9 @@ def _guard():
 def _table():
 	"""The message table with the two computed columns: the chat number and the message time."""
 	message = frappe.qb.DocType("WhatsApp Message")
-	number = Replace(
-		Case().when(message.type == "Incoming", message.field("from")).else_(message.field("to")), "+", ""
-	)
+	number = Case().when(message.type == "Incoming", Field("from", table=message)).else_(Field("to", table=message))
+	for character in NUMBER_NOISE:
+		number = Replace(number, character, "")
 	return message, number, Coalesce(message.message_timestamp, message.creation)
 
 
@@ -67,7 +71,7 @@ def _matching_numbers(search):
 	pattern = _like(search)
 	condition = message.message.like(pattern) | message.profile_name.like(pattern)
 	if re.search(r"\d", search):
-		condition = condition | number.like(_like(re.sub(r"[+\s-]", "", search)))
+		condition = condition | number.like(_like(re.sub(r"[+\s()-]", "", search)))
 	by_profile = list(_profile_names(search=search))
 	if by_profile:
 		condition = condition | number.isin(by_profile)
@@ -122,7 +126,7 @@ def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 			"name": names.get(chat.number) or chat.pop("message_name", None) or "",
 			"last_type": row.get("type"),
 			"last_content_type": row.get("content_type"),
-			"last_message": strip_html(row.get("message") or "")[:140],
+			"last_message": (row.get("message") or "")[:140],
 		})
 		chat.pop("message_name", None)
 	return chats
