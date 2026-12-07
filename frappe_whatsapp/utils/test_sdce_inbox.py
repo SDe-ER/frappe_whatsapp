@@ -172,7 +172,10 @@ class TestSDCEInbox(IntegrationTestCase):
 	def test_methods_are_get_only(self):
 		for method in (inbox.conversations, inbox.messages):
 			self.assertIn(method, frappe.whitelisted)
-			self.assertEqual(frappe.allowed_http_methods_for_whitelisted_func[method], ["GET"])
+			# Frappe 16 adds QUERY to a GET method: also a read, never a write.
+			allowed = set(frappe.allowed_http_methods_for_whitelisted_func[method])
+			self.assertIn("GET", allowed)
+			self.assertLessEqual(allowed, {"GET", "QUERY"})
 
 	def test_page_is_for_the_owner_role_and_calls_only_the_inbox(self):
 		with open(os.path.join(PAGE_DIR, "whatsapp_inbox.json"), encoding="utf-8") as handle:
