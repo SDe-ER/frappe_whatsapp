@@ -12,7 +12,20 @@ app_license = "MIT"
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/frappe_whatsapp/css/frappe_whatsapp.css"
-app_include_js = "/assets/frappe_whatsapp/js/frappe_whatsapp.js"
+# SDCE chat widget (DEC-20261207-004). Plain files: the app has no build step. The widget draws nothing and asks
+# the server nothing for a user without the role "SDCE WhatsApp Owner".
+app_include_js = [
+    "/assets/frappe_whatsapp/js/frappe_whatsapp.js",
+    "/assets/frappe_whatsapp/whatsapp_chat/whatsapp_chat.js?v=20261207a",
+]
+app_include_css = ["/assets/frappe_whatsapp/whatsapp_chat/whatsapp_chat.css?v=20261207a"]
+
+# Same sounds as shridarpatil/whatsapp_chat.
+sounds = [
+    {"name": "chat-notification", "src": "/assets/frappe/sounds/email.mp3", "volume": 0.2},
+    {"name": "chat-message-send", "src": "/assets/frappe/sounds/submit.mp3", "volume": 0.2},
+    {"name": "chat-message-receive", "src": "/assets/frappe/sounds/alert.mp3", "volume": 0.5},
+]
 # app_include_js = ["frappe_whatsapp.js"]
 
 # include js, css files in header of web template
@@ -204,6 +217,10 @@ scheduler_events = {
 
 
 doc_events = {
+    "WhatsApp Message": {
+        "after_insert": "frappe_whatsapp.utils.chat.on_message_insert",
+        "on_update": "frappe_whatsapp.utils.chat.on_message_update",
+    },
     "*": {
         "before_insert": "frappe_whatsapp.utils.run_server_script_for_doc_event",
         "after_insert": "frappe_whatsapp.utils.run_server_script_for_doc_event",

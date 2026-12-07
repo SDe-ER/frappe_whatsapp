@@ -177,12 +177,13 @@ class TestSDCEInbox(IntegrationTestCase):
 			self.assertIn("GET", allowed)
 			self.assertLessEqual(allowed, {"GET", "QUERY"})
 
-	def test_page_is_for_the_owner_role_and_calls_only_the_inbox(self):
+	def test_page_is_for_the_owner_role_and_only_mounts_the_chat_components(self):
 		with open(os.path.join(PAGE_DIR, "whatsapp_inbox.json"), encoding="utf-8") as handle:
 			page = json.load(handle)
 		self.assertEqual([row["role"] for row in page["roles"]], [OWNER_ROLE])
 		with open(os.path.join(PAGE_DIR, "whatsapp_inbox.js"), encoding="utf-8") as handle:
 			script = handle.read()
-		self.assertEqual(set(re.findall(r"frappe_whatsapp\.[\w.]+", script)), {"frappe_whatsapp.utils.inbox."})
-		for forbidden in ("frappe.client", "frappe.db.", "xcall", "insert", "set_value", "innerHTML", ".html("):
+		self.assertIn("frappe.WhatsAppChat.mount_page", script)
+		self.assertEqual(re.findall(r"frappe_whatsapp\.[\w.]+", script), [])
+		for forbidden in ("frappe.call", "frappe.client", "frappe.db.", "xcall", "insert", "set_value", "innerHTML", ".html("):
 			self.assertNotIn(forbidden, script, forbidden)

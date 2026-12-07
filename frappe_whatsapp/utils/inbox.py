@@ -91,6 +91,7 @@ def conversations(search: str | None = None, start: int = 0, limit: int = PAGE):
 		.select(
 			number.as_("number"), Max(at).as_("last_at"), Count("*").as_("messages"),
 			Max(message.profile_name).as_("message_name"),
+			Max(Case().when(message.type == "Incoming", at)).as_("last_incoming_at"),
 		)
 		.where(number != "")
 		.groupby(number)
@@ -147,7 +148,7 @@ def messages(number: str, start: int = 0, limit: int = PAGE, search: str | None 
 		.select(
 			message.name, message.type, message.content_type, message.message, at.as_("at"), message.status,
 			message.attach, message.media_status, message.media_mime_type, message.media_filename,
-			message.is_history, message.label,
+			message.is_history, message.label, message.owner,
 		)
 		.where(number_column == chat)
 		.orderby(at, order=Order.desc)

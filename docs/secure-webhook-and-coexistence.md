@@ -114,3 +114,40 @@ the GET handshake, whitelisting and the signup checks.
 `frappe_whatsapp/utils/test_sdce_history_and_access.py` covers the access lock, history and contacts import, the
 backfill and original-bytes media.
 `frappe_whatsapp/utils/test_sdce_inbox.py` covers the inbox: access, grouping, search, file URLs and read-only calls.
+
+## Chat widget (SDCE, DEC-20261207-004)
+
+A chat bubble on every Desk page and the page `whatsapp-inbox` show the WhatsApp chats and let the owner reply.
+The look and the flow follow [shridarpatil/whatsapp_chat](https://github.com/shridarpatil/whatsapp_chat) at commit
+`4ad3712528e9a56b536bccd190231663f04b8e7b`.
+
+- Frontend: `frappe_whatsapp/public/whatsapp_chat/` holds a modified port of that project's frontend. Those two files
+  are under the GNU General Public License, version 2 (`LICENSE` and `NOTICE` in that directory). The rest of this
+  app stays MIT. The app has no build step: the files are plain JavaScript and CSS.
+- Backend: `frappe_whatsapp/utils/chat.py` is new code. No backend code of whatsapp_chat is used.
+- Access: every method needs the role "SDCE WhatsApp Owner". There is no guest method. For a user without the role
+  the script asks the server nothing and adds nothing to the page.
+- Data: the existing WhatsApp Message records and their private files. No Contact, Customer, Supplier or
+  "WhatsApp Contact" record is created. Names come from WhatsApp Profiles.
+- Read state: `WhatsApp Profiles.last_read_at`. A read receipt goes to Meta only for an account with
+  "Allow auto read receipt" on.
+- Sending (`chat.send`, POST): only to a number that already has a chat, and only while the last Incoming message is
+  less than 24 hours old. Outside that time the method refuses and gives the reason. Templates are not sent. The
+  page asks for a confirmation before every send. 20 messages a minute for each user. A file goes to Meta as an
+  upload (not as a public link) and is stored as a private file with the same bytes. Allowed files: jpg, png, mp4,
+  3gp, aac, m4a, mp3, amr, ogg, pdf, Word, Excel, PowerPoint, txt, within Meta's size limits.
+- Audit: the owner and the creation time of the stored message are the sender and the time. Messages sent from the
+  chat have the label "Chat". A message that Meta refuses is stored with status "Failed".
+- Realtime: the events `whatsapp_chat_message` and `whatsapp_chat_status` go only to enabled users who hold the role.
+  An event carries the number and the record name, never the text. Imported history sends no event.
+- Sounds: the three sound names of whatsapp_chat (`chat-notification`, `chat-message-send`, `chat-message-receive`).
+
+| Method | HTTP | What it does |
+|---|---|---|
+| `chat.settings` | GET | user name, sound switches, limits |
+| `chat.rooms` | GET | chats with read state and reply window |
+| `chat.messages` | GET | messages of one chat |
+| `chat.contacts` | GET | synced contacts for the "new chat" dialog |
+| `chat.save_settings` | POST | store the sound switches |
+| `chat.mark_read` | POST | store the read mark |
+| `chat.send` | POST | send a text or a file |

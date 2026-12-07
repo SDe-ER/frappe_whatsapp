@@ -1,0 +1,21 @@
+WhatsApp chat widget (this directory only)
+
+The files whatsapp_chat.js and whatsapp_chat.css in this directory are a modified port of the frontend of
+"whatsapp_chat" by shridhar patil and contributors:
+
+  https://github.com/shridarpatil/whatsapp_chat
+  commit 4ad3712528e9a56b536bccd190231663f04b8e7b
+  files: whatsapp_chat/public/js/whatsapp_chat.bundle.js,
+         whatsapp_chat/public/js/components/*.js,
+         whatsapp_chat/public/css/whatsapp_chat.bundle.scss
+
+That repository ships the GNU General Public License, version 2, as its LICENSE file (its hooks.py says
+"unlicense"). The stricter of the two is applied here: the two files of this directory are distributed under
+the GNU General Public License, version 2. The full text is in the file LICENSE in this directory.
+The original entry file names its origin as "frappe.Chat, Author - Nihal Mittal".
+
+Changes made by SDCE (Shams Dubai Contracting Est.) on 2026-12-07 are listed at the top of each file.
+No backend code of whatsapp_chat is used: the server side (frappe_whatsapp/utils/chat.py) is new code.
+
+Everything outside this directory keeps the license of frappe_whatsapp (MIT, see license.txt at the root).
+This program comes with ABSOLUTELY NO WARRANTY; see the LICENSE file for details.

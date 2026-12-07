@@ -12,7 +12,8 @@
   "contact",
   "column_break_qdww",
   "title",
-  "whatsapp_account"
+  "whatsapp_account",
+  "last_read_at"
  ],
  "fields": [
   {
@@ -61,12 +62,19 @@
    "fieldtype": "Link",
    "label": "WhatsApp Account",
    "options": "WhatsApp Account"
+  },
+  {
+   "fieldname": "last_read_at",
+   "fieldtype": "Datetime",
+   "label": "Chat Read At",
+   "no_copy": 1,
+   "read_only": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-07 00:30:00.000000",
+ "modified": "2026-12-07 10:30:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe Whatsapp",
  "name": "WhatsApp Profiles",
